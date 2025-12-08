@@ -1,6 +1,6 @@
 services:
   oci-panel:
-    build: .
+    image: adiecho/oci-panel:latest
     container_name: oci-panel
     restart: unless-stopped
     ports:
