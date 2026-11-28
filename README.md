@@ -106,7 +106,7 @@ oci-panel.exe
 
 ### 自动构建镜像（CircleCI）
 
-`.circleci/config.yml` 在每次 push 时构建 `linux/amd64` 与 `linux/arm64` 并推送 `adiecho/oci-panel:latest`，另用 `:buildcache` 标签做 registry 层缓存。
+`.circleci/config.yml` 在每次 push 时于 `large` 机器上构建 `linux/amd64` 与 `linux/arm64` 并推送 `adiecho/oci-panel:latest`。不使用构建缓存，每次都是冷构建；因此构建时间较长，属于预期行为。
 
 1. 在 CircleCI 中连接本仓库并创建项目。
 2. Project Settings → Environment Variables 添加：

@@ -12,8 +12,9 @@ jobs:
   build-and-push:
     machine:
       image: ubuntu-2404:current
-    # Increase to large (4 vCPU / 16 GB) if builds time out.
-    resource_class: medium
+    # large: 4 vCPU / 16 GB. No build cache is used, so every run is cold;
+    # the extra cores are what keeps a cold build inside the step timeout.
+    resource_class: large
     environment:
       IMAGE: adiecho/oci-panel
     steps:
@@ -72,8 +73,6 @@ jobs:
               --provenance=false \
               --label "org.opencontainers.image.source=https://github.com/AdiEcho/oci-panel" \
               --label "org.opencontainers.image.revision=${CIRCLE_SHA1}" \
-              --cache-from "type=registry,ref=${IMAGE}:buildcache" \
-              --cache-to  "type=registry,ref=${IMAGE}:buildcache,mode=max" \
               ${TAGS} \
               .
 
