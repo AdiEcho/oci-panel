@@ -17,17 +17,7 @@ import {
   MoreHorizontal,
   Network
 } from '@lucide/vue'
-import {
-  ociApi,
-  taskApi,
-  presetApi,
-  keyApi,
-  proxyApi,
-  type KeyItem,
-  type ImageInfo,
-  type Preset,
-  type ProxyItem
-} from '@/api'
+import { ociApi, taskApi, presetApi, keyApi, proxyApi, type KeyItem, type Preset, type ProxyItem } from '@/api'
 import { toast } from '@/composables/useToast'
 import { useSelection } from '@/composables/useSelection'
 import { usePagination } from '@/composables/usePagination'
@@ -38,13 +28,13 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Switch } from '@/components/ui/switch'
 import { Select } from '@/components/ui/select'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog'
 import { Dropdown, DropdownItem } from '@/components/ui/dropdown'
 import type { Config } from '@/views/configs/types'
 import ConfigDetailsDrawer from './configs/components/ConfigDetailsDrawer.vue'
+import CreateInstanceModal from './configs/components/CreateInstanceModal.vue'
 
 // 配置列表状态
 const configs = ref<Config[]>([])
@@ -73,7 +63,6 @@ const selectedConfigForDetails = ref<Config | null>(null)
 // 加载状态
 const submitting = ref(false)
 const submittingInstance = ref(false)
-const loadingImages = ref(false)
 
 // 文件上传
 const isDragging = ref(false)
@@ -97,8 +86,6 @@ const instanceForm = ref({
   isTaskMode: true
 })
 const sshKeys = ref<KeyItem[]>([])
-const availableImages = ref<ImageInfo[]>([])
-const filteredImages = ref<ImageInfo[]>([])
 const presets = ref<Preset[]>([])
 const selectedPresetId = ref('')
 const proxies = ref<ProxyItem[]>([])
@@ -161,7 +148,7 @@ const loadPresets = async () => {
   }
 }
 
-const applyPreset = async (presetId: string) => {
+const applyPreset = (presetId: string) => {
   if (!presetId) return
   const preset = presets.value.find(p => p.id === presetId)
   if (preset) {
@@ -176,44 +163,11 @@ const applyPreset = async (presetId: string) => {
     if (preset.sshKeyId) {
       instanceForm.value.sshKeyId = preset.sshKeyId
     }
-    if (selectedConfigForInstance.value) {
-      await loadImages(
-        selectedConfigForInstance.value.id,
-        instanceForm.value.ociRegion,
-        preset.architecture,
-        instanceForm.value.shape
-      )
-      if (preset.imageId && filteredImages.value.some(img => img.id === preset.imageId)) {
-        instanceForm.value.imageId = preset.imageId
-      }
-    } else if (preset.imageId) {
+    if (preset.imageId) {
       instanceForm.value.imageId = preset.imageId
     }
     toast.success(`已应用预设: ${preset.name}`)
   }
-}
-
-const loadImages = async (configId: string, region: string, architecture: string, shape?: string) => {
-  if (!configId || !region || !architecture) return
-  loadingImages.value = true
-  try {
-    const response = await ociApi.images({ configId, region, architecture, shape: shape || undefined })
-    availableImages.value = response.data || []
-    filterImagesByOS()
-  } catch {
-    availableImages.value = []
-    filteredImages.value = []
-  } finally {
-    loadingImages.value = false
-  }
-}
-
-const filterImagesByOS = () => {
-  const os = instanceForm.value.operationSystem.toLowerCase()
-  filteredImages.value = availableImages.value.filter(img =>
-    img.operatingSystem.toLowerCase().includes(os === 'oracle linux' ? 'oracle' : os)
-  )
-  instanceForm.value.imageId = filteredImages.value.length > 0 ? filteredImages.value[0].id : ''
 }
 
 // 配置操作
@@ -345,66 +299,10 @@ const submitBatchProxy = async () => {
   }
 }
 
-// 创建实例
-const createInstance = async (config: Config) => {
+// 创建实例（表单与提交由 CreateInstanceModal 承载，配置列表与详情共用）
+const createInstance = (config: Config) => {
   selectedConfigForInstance.value = config
-  instanceForm.value.ociRegion = config.ociRegion
-  selectedPresetId.value = ''
-  await Promise.all([loadSSHKeys(), loadPresets()])
-  instanceForm.value.shape = ''
-  await loadImages(config.id, config.ociRegion, instanceForm.value.architecture)
   showCreateInstanceModal.value = true
-}
-const closeInstanceModal = () => {
-  showCreateInstanceModal.value = false
-  selectedConfigForInstance.value = null
-  availableImages.value = []
-  filteredImages.value = []
-}
-const onArchitectureChange = () => {
-  // 手动切换架构后旧规格不再适用，回到该架构的默认免费规格。
-  instanceForm.value.shape = ''
-  if (selectedConfigForInstance.value)
-    loadImages(selectedConfigForInstance.value.id, instanceForm.value.ociRegion, instanceForm.value.architecture)
-}
-const onOperationSystemChange = () => {
-  filterImagesByOS()
-}
-
-const submitInstanceTask = async () => {
-  const config = selectedConfigForInstance.value
-  if (!config) {
-    toast.warning('请先选择配置')
-    return
-  }
-  if (!instanceForm.value.sshKeyId) {
-    toast.warning('请选择SSH公钥')
-    return
-  }
-  submittingInstance.value = true
-  try {
-    await taskApi.create({
-      userId: config.id,
-      ociRegion: instanceForm.value.ociRegion,
-      ocpus: instanceForm.value.ocpus,
-      memory: instanceForm.value.memory,
-      disk: instanceForm.value.disk,
-      bootVolumeVpu: instanceForm.value.bootVolumeVpu,
-      architecture: instanceForm.value.architecture,
-      shape: instanceForm.value.shape || undefined,
-      operationSystem: instanceForm.value.operationSystem,
-      imageId: instanceForm.value.imageId || undefined,
-      sshKeyId: instanceForm.value.sshKeyId,
-      interval: instanceForm.value.interval || 60,
-      executeOnce: !instanceForm.value.isTaskMode
-    })
-    toast.success(instanceForm.value.isTaskMode ? '任务已创建，可在任务列表查看' : '实例创建请求已提交')
-    closeInstanceModal()
-  } catch (error: any) {
-    toast.error(error.message || '创建失败')
-  } finally {
-    submittingInstance.value = false
-  }
 }
 
 // 批量创建实例
@@ -737,144 +635,13 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
       </form>
     </Dialog>
 
-    <!-- Create Instance Modal -->
-    <Dialog v-model:open="showCreateInstanceModal">
-      <DialogHeader class="mb-4">
-        <DialogTitle>创建实例任务</DialogTitle>
-        <DialogDescription>
-          为配置
-          <span class="text-primary font-medium">{{ selectedConfigForInstance?.username }}</span>
-          创建实例
-        </DialogDescription>
-      </DialogHeader>
-      <form class="space-y-4" @submit.prevent="submitInstanceTask">
-        <div v-if="presets.length > 0">
-          <label class="block text-sm font-medium mb-2">选择预设</label>
-          <select
-            v-model="selectedPresetId"
-            class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-            @change="applyPreset(selectedPresetId)"
-          >
-            <option value="">手动填写配置</option>
-            <option v-for="preset in presets" :key="preset.id" :value="preset.id">
-              {{ preset.name }} ({{ preset.ocpus }}核 {{ preset.memory }}GB {{ preset.architecture }})
-            </option>
-          </select>
-          <p class="text-xs text-muted-foreground mt-1">
-            选择预设后自动填充配置，或在
-            <RouterLink to="/presets" class="text-primary hover:underline">预设配置</RouterLink>
-            中管理
-          </p>
-        </div>
-        <div>
-          <label class="block text-sm font-medium mb-2">区域</label>
-          <Input v-model="instanceForm.ociRegion" placeholder="例: ap-singapore-1" required />
-        </div>
-        <div class="grid grid-cols-2 gap-4">
-          <div>
-            <label class="block text-sm font-medium mb-2">CPU核心数</label>
-            <Input v-model.number="instanceForm.ocpus" type="number" step="0.1" min="0.1" required />
-          </div>
-          <div>
-            <label class="block text-sm font-medium mb-2">内存(GB)</label>
-            <Input v-model.number="instanceForm.memory" type="number" step="0.1" min="0.1" required />
-          </div>
-        </div>
-        <div class="grid grid-cols-3 gap-4">
-          <div>
-            <label class="block text-sm font-medium mb-2">磁盘(GB)</label>
-            <Input v-model.number="instanceForm.disk" type="number" min="50" required />
-          </div>
-          <div>
-            <label class="block text-sm font-medium mb-2">VPU/GB</label>
-            <select
-              v-model.number="instanceForm.bootVolumeVpu"
-              class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-            >
-              <option v-for="vpu in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]" :key="vpu" :value="vpu">
-                {{ vpu }}
-              </option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-medium mb-2">架构</label>
-            <select
-              v-model="instanceForm.architecture"
-              class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-              @change="onArchitectureChange"
-            >
-              <option value="ARM">ARM</option>
-              <option value="AMD">AMD</option>
-            </select>
-          </div>
-        </div>
-        <p v-if="instanceForm.shape" class="text-xs text-muted-foreground">
-          规格:
-          <span class="font-mono">{{ instanceForm.shape }}</span>
-        </p>
-        <div class="grid grid-cols-2 gap-4">
-          <div>
-            <label class="block text-sm font-medium mb-2">操作系统</label>
-            <select
-              v-model="instanceForm.operationSystem"
-              class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-              @change="onOperationSystemChange"
-            >
-              <option value="Ubuntu">Ubuntu</option>
-              <option value="CentOS">CentOS</option>
-              <option value="Oracle Linux">Oracle Linux</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-medium mb-2">系统版本</label>
-            <select
-              v-model="instanceForm.imageId"
-              class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-              :disabled="loadingImages"
-            >
-              <option value="">
-                {{ loadingImages ? '加载中...' : filteredImages.length === 0 ? '无可用镜像' : '自动选择最新' }}
-              </option>
-              <option v-for="img in filteredImages" :key="img.id" :value="img.id">
-                {{ img.operatingSystem }} {{ img.operatingSystemVersion }}
-              </option>
-            </select>
-          </div>
-        </div>
-        <div>
-          <label class="block text-sm font-medium mb-2">SSH公钥</label>
-          <select
-            v-model="instanceForm.sshKeyId"
-            class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
-            required
-          >
-            <option value="">请选择SSH公钥</option>
-            <option v-for="key in sshKeys" :key="key.id" :value="key.id">{{ key.name }}</option>
-          </select>
-          <p class="text-xs text-muted-foreground mt-2">
-            请先在
-            <RouterLink to="/keys" class="text-primary hover:underline">密钥管理</RouterLink>
-            中添加SSH公钥
-          </p>
-        </div>
-        <div class="flex items-center gap-3 py-2">
-          <Switch v-model="instanceForm.isTaskMode" />
-          <span class="text-sm font-medium">抢占实例任务</span>
-          <span class="text-xs text-muted-foreground">（持续尝试直到成功）</span>
-        </div>
-        <div v-if="instanceForm.isTaskMode">
-          <label class="block text-sm font-medium mb-2">执行间隔（秒）</label>
-          <Input v-model.number="instanceForm.interval" type="number" min="10" placeholder="60" />
-        </div>
-        <DialogFooter class="mt-6">
-          <Button type="button" variant="outline" @click="closeInstanceModal">取消</Button>
-          <Button type="submit" :disabled="submittingInstance">
-            <Loader2 v-if="submittingInstance" class="w-4 h-4 animate-spin" />
-            {{ submittingInstance ? '创建中...' : instanceForm.isTaskMode ? '创建任务' : '创建实例' }}
-          </Button>
-        </DialogFooter>
-      </form>
-    </Dialog>
+    <!-- Create Instance Modal（配置列表与配置详情实例列表共用） -->
+    <CreateInstanceModal
+      v-model:open="showCreateInstanceModal"
+      :user-id="selectedConfigForInstance?.id || ''"
+      :oci-region="selectedConfigForInstance?.ociRegion || ''"
+      :username="selectedConfigForInstance?.username"
+    />
 
     <!-- Batch Create Instance Modal -->
     <Dialog v-model:open="showBatchCreateModal">

@@ -1,5 +1,19 @@
 <script setup lang="ts">
-import { Loader2, Server, Play, Square, RotateCcw, Globe, Settings, Terminal, Trash2, Copy, Zap, AlertTriangle } from '@lucide/vue'
+import {
+  Loader2,
+  Server,
+  Plus,
+  Play,
+  Square,
+  RotateCcw,
+  Globe,
+  Settings,
+  Terminal,
+  Trash2,
+  Copy,
+  Zap,
+  AlertTriangle
+} from '@lucide/vue'
 import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -21,6 +35,7 @@ const emit = defineEmits<{
   'change-ip': [instanceId: string]
   edit: [instance: Instance]
   'cloud-shell': [instanceId: string]
+  create: []
 }>()
 
 const copyText = async (text: string, label: string) => {
@@ -78,6 +93,10 @@ const handleChangeIpClick = (instance: Instance) => {
       <Server class="w-10 h-10 text-muted-foreground" />
     </div>
     <p class="text-muted-foreground text-lg">暂无实例</p>
+    <Button variant="success" class="mt-4" @click="$emit('create')">
+      <Plus class="w-4 h-4" />
+      创建实例
+    </Button>
   </div>
   <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-4">
     <Card v-for="instance in instances" :key="instance.id" class="p-5 hover:border-primary/50 transition-colors">
@@ -209,9 +228,7 @@ const handleChangeIpClick = (instance: Instance) => {
 
         <!-- 500Mbps 异常或配额超限 -->
         <div
-          v-else-if="
-            instance.bandwidth500?.status === 'repair-required' || instance.bandwidth500?.status === 'failed'
-          "
+          v-else-if="instance.bandwidth500?.status === 'repair-required' || instance.bandwidth500?.status === 'failed'"
           class="bg-destructive/10 border border-destructive/30 rounded-lg p-3 col-span-2 space-y-2"
         >
           <div class="flex items-center justify-between text-destructive text-xs font-semibold">
@@ -225,7 +242,11 @@ const handleChangeIpClick = (instance: Instance) => {
             class="text-xs text-muted-foreground line-clamp-2"
             :title="instance.bandwidth500.actionBlockedReason || instance.bandwidth500.lastError"
           >
-            {{ instance.bandwidth500.actionBlockedReason || instance.bandwidth500.lastError || 'NLB 配额超限或云端网络配置异常' }}
+            {{
+              instance.bandwidth500.actionBlockedReason ||
+              instance.bandwidth500.lastError ||
+              'NLB 配额超限或云端网络配置异常'
+            }}
           </p>
           <div class="flex items-center justify-between pt-0.5">
             <span class="text-[11px] text-muted-foreground">

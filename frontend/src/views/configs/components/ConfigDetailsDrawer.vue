@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, watch } from 'vue'
-import { X, Loader2, RefreshCw, Settings, Server, HardDrive, Network, BarChart3 } from '@lucide/vue'
+import { X, Loader2, RefreshCw, Plus, Settings, Server, HardDrive, Network, BarChart3 } from '@lucide/vue'
 import { ociApi, instanceApi } from '@/api'
 import { toast } from '@/composables/useToast'
 import { Button } from '@/components/ui/button'
@@ -15,6 +15,7 @@ import VcnsTab from './tabs/VcnsTab.vue'
 import TrafficTab from './tabs/TrafficTab.vue'
 import UserListCard from './UserListCard.vue'
 import EditInstanceModal from './EditInstanceModal.vue'
+import CreateInstanceModal from './CreateInstanceModal.vue'
 import CloudShellModal from './CloudShellModal.vue'
 import VolumeEditModal from './VolumeEditModal.vue'
 import SecurityListModal from './SecurityListModal.vue'
@@ -65,6 +66,7 @@ const userForm = ref({ email: '', dbUserName: '', description: '' })
 
 // 子组件弹窗状态
 const showEditInstanceModal = ref(false)
+const showCreateInstanceModal = ref(false)
 const showCloudShellModal = ref(false)
 const showVolumeEditModal = ref(false)
 const showSecurityListModal = ref(false)
@@ -399,6 +401,13 @@ const openSecurityList = (vcn: any) => {
 const openCreateVcn = () => {
   showCreateVcnModal.value = true
 }
+const openCreateInstance = () => {
+  showCreateInstanceModal.value = true
+}
+// 创建任务提交成功后，等待任务执行片刻再拉取实例列表；用户也可手动刷新。
+const onInstanceCreated = () => {
+  setTimeout(() => loadInstances(true), 3000)
+}
 </script>
 
 <template>
@@ -445,10 +454,16 @@ const openCreateVcn = () => {
                     {{ tab.label }}
                   </button>
                 </div>
-                <Button variant="outline" size="sm" :disabled="loadingTab" @click="refreshCurrentTab">
-                  <RefreshCw :class="['w-4 h-4', loadingTab && 'animate-spin']" />
-                  刷新
-                </Button>
+                <div class="flex items-center gap-2">
+                  <Button v-if="activeTab === 'instances'" variant="success" size="sm" @click="openCreateInstance">
+                    <Plus class="w-4 h-4" />
+                    创建实例
+                  </Button>
+                  <Button variant="outline" size="sm" :disabled="loadingTab" @click="refreshCurrentTab">
+                    <RefreshCw :class="['w-4 h-4', loadingTab && 'animate-spin']" />
+                    刷新
+                  </Button>
+                </div>
               </div>
 
               <!-- Basic Info Tab -->
@@ -476,6 +491,7 @@ const openCreateVcn = () => {
                   @change-ip="changeIP"
                   @edit="openEditInstance"
                   @cloud-shell="openCloudShell"
+                  @create="openCreateInstance"
                 />
               </div>
 
@@ -566,6 +582,13 @@ const openCreateVcn = () => {
     :vcn="selectedVcn"
     :user-id="configDetails?.userId || ''"
     @refresh="loadVCNs(true)"
+  />
+  <CreateInstanceModal
+    v-model:open="showCreateInstanceModal"
+    :user-id="configDetails?.userId || ''"
+    :oci-region="configDetails?.region || config?.ociRegion || ''"
+    :username="configDetails?.username || config?.username"
+    @created="onInstanceCreated"
   />
   <CreateVcnModal v-model:open="showCreateVcnModal" :user-id="configDetails?.userId || ''" @refresh="loadVCNs(true)" />
 </template>
