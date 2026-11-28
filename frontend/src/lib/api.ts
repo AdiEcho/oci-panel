@@ -32,7 +32,14 @@ const api = axios.create({
 api.interceptors.response.use(
   response => {
     const data = response.data
-    if (data.code && data.code !== 200) {
+    // 后端统一返回 { code, message, data }。非 JSON 信封（例如被 SPA fallback
+    // 误返回的 index.html）必须按失败处理，不能当成删除/更新成功。
+    if (!data || typeof data !== 'object' || typeof data.code !== 'number') {
+      const msg = '服务端返回了非预期响应'
+      toast.error(msg)
+      return Promise.reject(new Error(msg))
+    }
+    if (data.code !== 200) {
       const msg = data.message || '请求失败'
       toast.error(msg)
       return Promise.reject(new Error(msg))

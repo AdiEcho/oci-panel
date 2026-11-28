@@ -1,10 +1,14 @@
 package router
 
 import (
+	"net/http"
+	"strings"
+
 	"github.com/adiecho/oci-panel/internal/config"
 	"github.com/adiecho/oci-panel/internal/controllers"
 	"github.com/adiecho/oci-panel/internal/database"
 	"github.com/adiecho/oci-panel/internal/middleware"
+	"github.com/adiecho/oci-panel/internal/models"
 	"github.com/adiecho/oci-panel/internal/services"
 	"github.com/gin-gonic/gin"
 )
@@ -135,6 +139,7 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 		bootVolume := api.Group("/bootVolume")
 		{
 			bootVolume.POST("/update", instanceCtrl.UpdateBootVolumeById)
+			bootVolume.POST("/delete", instanceCtrl.DeleteBootVolume)
 		}
 
 		ipCtrl := controllers.NewIpController(ipService)
@@ -204,8 +209,13 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 		}
 	}
 
-	// SPA fallback - 所有未匹配的路由都返回 index.html，让前端路由接管
+	// SPA fallback - 前端路由交还 index.html；/api 下未匹配的接口必须返回 JSON 404，
+	// 否则 200 + HTML 会被前端 axios 当成成功响应。
 	r.NoRoute(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+			c.JSON(http.StatusNotFound, models.ErrorResponse(404, "接口不存在: "+c.Request.URL.Path))
+			return
+		}
 		c.File("./frontend/dist/index.html")
 	})
 

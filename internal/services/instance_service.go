@@ -179,6 +179,17 @@ func (s *InstanceService) UpdateBootVolumeById(userId string, bootVolumeId strin
 	return s.ociService.UpdateBootVolume(ctx, &user, bootVolumeId, sizeInGBs, vpusPerGB)
 }
 
+// DeleteBootVolumeById 直接通过引导卷ID删除引导卷
+func (s *InstanceService) DeleteBootVolumeById(userId string, bootVolumeId string) error {
+	var user models.OciUser
+	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
+		return fmt.Errorf("user not found: %w", err)
+	}
+
+	ctx := context.Background()
+	return s.ociService.DeleteBootVolume(ctx, &user, bootVolumeId)
+}
+
 // CreateCloudShellConnection 创建Cloud Shell连接
 func (s *InstanceService) CreateCloudShellConnection(userId string, instanceId string, publicKey string) (map[string]string, error) {
 	var user models.OciUser
