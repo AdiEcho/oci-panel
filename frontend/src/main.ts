@@ -13,7 +13,6 @@ const pinia = createPinia()
 app.use(pinia)
 const auth = useAuthStore(pinia)
 configureApiAuth({
-  getToken: () => auth.token,
   onUnauthorized: () => {
     auth.logout()
     window.location.href = '/login'

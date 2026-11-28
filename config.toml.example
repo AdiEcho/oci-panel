@@ -1,3 +1,8 @@
+# 示例配置：使用前请复制为 config.toml（cp config.toml.example config.toml）。
+# - web.password 必须填写：bcrypt 哈希（推荐）或足够强度的明文；留空会导致启动失败。
+# - 面板自身不提供 TLS：不要在未启用 TLS 的情况下直接暴露到公网，
+#   需要公网访问时请置于 HTTPS 反向代理之后。
+
 [server]
 port = "8999"
 

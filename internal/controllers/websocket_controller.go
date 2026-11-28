@@ -67,7 +67,9 @@ func (wc *WebSocketController) checkOrigin(r *http.Request) bool {
 		return true
 	}
 	for _, a := range wc.allowedOrigins {
-		if a == "*" || strings.EqualFold(strings.TrimSpace(a), origin) {
+		// 通配符来源已在 config.Load 阶段被拒绝（启动即失败），此处不得再放行 "*"，
+		// 仅按白名单精确匹配 Origin，避免配置缺陷演变成跨站 WebSocket 连接。
+		if strings.EqualFold(strings.TrimSpace(a), origin) {
 			return true
 		}
 	}

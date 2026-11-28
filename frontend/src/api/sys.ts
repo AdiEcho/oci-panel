@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { get, post } from './http'
 
 /** 系统配置（密钥目录 / 日志级别 / 缓存开关）。 */
@@ -8,19 +9,17 @@ export interface SysConfig {
   cacheInterval?: number
 }
 
-/** 登录结果：未完成时返回需要的二次验证标志，完成时带 token。 */
+/** 登录结果：未完成时返回需要的二次验证标志；会话 JWT 由服务端写入 Cookie。 */
 export interface LoginResultData {
   needMfa?: boolean
   needPasskey?: boolean
   passkeyEnabled?: boolean
   mfaTicket?: string
-  token?: string
   username?: string
 }
 
-/** 颁发 token 的结果（MFA / Passkey 验证成功后）。 */
+/** 验证成功结果（MFA / Passkey 验证通过后由服务端写入会话 Cookie）。 */
 export interface TokenData {
-  token: string
   username: string
 }
 
@@ -49,11 +48,12 @@ export interface Glance {
 export const sysApi = {
   login: (account: string, password: string) => post<LoginResultData>('/sys/login', { account, password }),
   checkMfaCode: (ticket: string, code: string) => post<TokenData>('/sys/checkMfaCode', { ticket, code }),
+  logout: () => post('/sys/logout', {}, { skipAuthRedirect: true }),
   issueWebSocketTicket: () => post<WebSocketTicket>('/sys/wsTicket', {}),
   getSysCfg: () => get<SysConfig>('/sys/getSysCfg'),
   updateCacheCfg: (req: { cacheEnabled: boolean; cacheInterval: number }) => post('/sys/updateCacheCfg', req),
   refreshCache: () => post('/sys/refreshCache', {}),
-  getAuthStatus: () => get<AuthStatus>('/sys/getAuthStatus'),
+  getAuthStatus: (config?: AxiosRequestConfig) => get<AuthStatus>('/sys/getAuthStatus', config),
   generateMfaSecret: () => post<MfaSecret>('/sys/generateMfaSecret', {}),
   enableMfa: (req: { secret: string; code: string }) => post('/sys/enableMfa', req),
   disableMfa: () => post('/sys/disableMfa', {}),

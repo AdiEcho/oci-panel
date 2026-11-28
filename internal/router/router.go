@@ -46,6 +46,7 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 		sys := api.Group("/sys")
 		{
 			sys.POST("/login", sysCtrl.Login)
+			sys.POST("/logout", sysCtrl.Logout)
 			sys.POST("/checkMfaCode", sysCtrl.CheckMfaCode)
 			sys.POST("/wsTicket", wsCtrl.IssueTicket)
 			sys.GET("/getGlance", sysCtrl.GetGlance)

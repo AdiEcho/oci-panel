@@ -20,7 +20,10 @@ func main() {
 
 	middleware.InitJwtSecret(cfg)
 
-	r := gin.Default()
+	r := gin.New()
+	// 不使用 gin.Default()：默认日志会打印完整 URL，WebSocket 票据等查询参数会落盘。
+	// Recovery 保留 panic 恢复，请求日志改用脱敏版本。
+	r.Use(gin.Recovery(), middleware.RequestLogger())
 	services := router.Setup(r, cfg)
 
 	// 启动定时任务服务

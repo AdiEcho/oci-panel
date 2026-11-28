@@ -320,6 +320,7 @@ func (pc *ProxyController) TestProxy(c *gin.Context) {
 	if req.ID != "" {
 		var saved models.ProxyConfig
 		if err := database.GetDB().Where("id = ?", req.ID).First(&saved).Error; err == nil {
+			proxy.ID = saved.ID
 			if proxy.Protocol == "" {
 				proxy.Protocol = saved.Protocol
 			}

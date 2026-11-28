@@ -248,10 +248,10 @@ func (pc *PasskeyController) FinishLogin(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, models.SuccessResponse(LoginResponse{
-		Token:    token,
+	// 令牌只写入 HttpOnly Cookie，响应体只返回账号名。
+	middleware.SetSessionCookie(c, token)
+	c.JSON(http.StatusOK, models.SuccessResponse(AuthSessionResponse{
 		Username: pc.cfg.Web.Account,
-		NeedMFA:  false,
 	}, "Passkey login successful"))
 }
 

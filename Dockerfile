@@ -23,6 +23,9 @@ WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=backend-builder /app/oci-panel .
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
-COPY config.toml.example ./config.toml
+# 镜像内不预置 config.toml，只放示例文件：避免容器未挂载配置时静默使用可猜测的默认账号启动。
+# 运行时必须挂载配置（docker-compose.yml 已挂载 ./config.toml:/app/config.toml:ro）；
+# 缺少 config.toml 时进程会直接报 "Failed to read config file" 并退出。
+COPY config.toml.example ./config.toml.example
 EXPOSE 8999
 CMD ["./oci-panel"]

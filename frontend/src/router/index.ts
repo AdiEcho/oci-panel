@@ -62,8 +62,10 @@ const router = createRouter({
   routes
 })
 
-router.beforeEach((to, _from, next) => {
+router.beforeEach(async (to, _from, next) => {
   const authStore = useAuthStore()
+  // 会话状态存放在 HttpOnly Cookie 中，进入路由前需向服务端确认一次。
+  await authStore.bootstrap()
 
   if (to.meta.requiresAuth && !authStore.isAuthenticated) {
     next('/login')

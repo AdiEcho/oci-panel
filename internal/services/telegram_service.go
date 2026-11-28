@@ -3,10 +3,12 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +56,9 @@ type TelegramUpdate struct {
 		From struct {
 			ID int64 `json:"id"`
 		} `json:"from"`
-		Message struct {
+		// 用指针以区分「字段缺失」与「零值」：消息过期或被删除时 Telegram 不回传 message，
+		// 此时必须按鉴权失败处理，而不是当成 chatID=0。
+		Message *struct {
 			MessageID int `json:"message_id"`
 			Chat      struct {
 				ID int64 `json:"id"`
@@ -67,6 +71,23 @@ type TelegramUpdate struct {
 type TelegramResponse struct {
 	Ok     bool             `json:"ok"`
 	Result []TelegramUpdate `json:"result"`
+}
+
+// botPathRe 匹配 Telegram API 路径中的 bot token 段（/bot<token>/）。
+// net/http 的传输错误会带上完整请求 URL，不脱敏就会把 token 写进日志。
+var botPathRe = regexp.MustCompile(`/bot[^/\s"]+/`)
+
+// redactBotURL 把字符串里的 bot token 替换为 [REDACTED]。
+func redactBotURL(text string) string {
+	return botPathRe.ReplaceAllString(text, "/bot[REDACTED]/")
+}
+
+// redactTelegramError 对错误文本脱敏后重建错误，避免 %w 包裹时重新暴露 URL。
+func redactTelegramError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(redactBotURL(err.Error()))
 }
 
 type InlineKeyboardButton struct {
@@ -172,7 +193,7 @@ func (s *TelegramService) doSendMessage(chatID, text string, replyMarkup *Inline
 
 	resp, err := http.PostForm(apiURL, params)
 	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
+		return fmt.Errorf("failed to send message: %w", redactTelegramError(err))
 	}
 	defer resp.Body.Close()
 
@@ -203,7 +224,7 @@ func (s *TelegramService) editMessage(chatID string, messageID int, text string,
 
 	resp, err := http.PostForm(apiURL, params)
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	defer resp.Body.Close()
 
@@ -223,7 +244,7 @@ func (s *TelegramService) deleteMessage(chatID string, messageID int) error {
 
 	resp, err := http.PostForm(apiURL, params)
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	defer resp.Body.Close()
 
@@ -242,7 +263,7 @@ func (s *TelegramService) answerCallbackQuery(callbackQueryID string) error {
 
 	resp, err := http.PostForm(apiURL, params)
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	defer resp.Body.Close()
 
@@ -291,7 +312,7 @@ func (s *TelegramService) pollUpdates() {
 		default:
 			updates, err := s.getUpdates(offset)
 			if err != nil {
-				log.Printf("Error getting updates: %v", err)
+				log.Printf("Error getting updates: %v", redactTelegramError(err))
 				time.Sleep(5 * time.Second)
 				continue
 			}
@@ -319,13 +340,13 @@ func (s *TelegramService) getUpdates(offset int) ([]TelegramUpdate, error) {
 
 	resp, err := http.PostForm(apiURL, params)
 	if err != nil {
-		return nil, err
+		return nil, redactTelegramError(err)
 	}
 	defer resp.Body.Close()
 
 	var result TelegramResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
+		return nil, redactTelegramError(err)
 	}
 
 	if !result.Ok {
@@ -353,7 +374,14 @@ func (s *TelegramService) handleUpdate(update TelegramUpdate) {
 	}
 
 	if update.CallbackQuery != nil {
-		if fmt.Sprintf("%d", update.CallbackQuery.From.ID) != chatID {
+		// 鉴权必须与消息路径使用同一个 chat 字段：私聊时 From.ID 与 Chat.ID 相同，
+		// 但 Bot 加入群组后配置的 chatID 是负数群组 ID，用 From.ID 比对会静默拒绝所有回调按钮。
+		// Message 可能为缺失（过期或已删除的消息），此时无法判定来源 chat，直接忽略。
+		if update.CallbackQuery.Message == nil {
+			s.answerCallbackQuery(update.CallbackQuery.ID)
+			return
+		}
+		if fmt.Sprintf("%d", update.CallbackQuery.Message.Chat.ID) != chatID {
 			s.answerCallbackQuery(update.CallbackQuery.ID)
 			return
 		}
@@ -398,7 +426,7 @@ func (s *TelegramService) handleCallback(callback *struct {
 	From struct {
 		ID int64 `json:"id"`
 	} `json:"from"`
-	Message struct {
+	Message *struct {
 		MessageID int `json:"message_id"`
 		Chat      struct {
 			ID int64 `json:"id"`
@@ -406,6 +434,9 @@ func (s *TelegramService) handleCallback(callback *struct {
 	} `json:"message"`
 	Data string `json:"data"`
 }) {
+	if callback.Message == nil {
+		return
+	}
 	chatID := fmt.Sprintf("%d", callback.Message.Chat.ID)
 	messageID := callback.Message.MessageID
 
@@ -674,7 +705,7 @@ func (s *TelegramService) TestConnection() error {
 	apiURL := fmt.Sprintf(TelegramAPIURL, botToken, "getMe")
 	resp, err := http.Get(apiURL)
 	if err != nil {
-		return fmt.Errorf("connection failed: %w", err)
+		return fmt.Errorf("connection failed: %w", redactTelegramError(err))
 	}
 	defer resp.Body.Close()
 

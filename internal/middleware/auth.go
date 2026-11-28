@@ -22,6 +22,14 @@ const (
 	jwtSecretSettingKey = "jwt_secret"
 )
 
+// 会话令牌通过 HttpOnly Cookie 下发，不再暴露给 JavaScript；
+// Cookie 有效期与 JWT 过期时间共用同一个常量，避免两者漂移。
+const (
+	SessionCookieName    = "oci_session"
+	SessionTTL           = 12 * time.Hour
+	SessionMaxAgeSeconds = int(SessionTTL / time.Second)
+)
+
 // InitJwtSecret 解析并初始化 JWT 签名密钥，优先级：
 //  1. config.toml 中显式配置的 web.jwt_secret；
 //  2. 数据库 sys_setting 中此前自动生成并持久化的密钥；
@@ -88,7 +96,7 @@ func GenerateToken(username string) (string, error) {
 	claims := Claims{
 		Username: username,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(12 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(SessionTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -113,6 +121,26 @@ func ParseToken(tokenString string) (*Claims, error) {
 	return nil, jwt.ErrSignatureInvalid
 }
 
+// sessionCookieSecure 判断是否应给会话 Cookie 打上 Secure 标记。
+// 面板的常见部署是前置反向代理（Nginx / Caddy / 云负载均衡）终止 TLS，
+// 后端收到的是明文 HTTP，此时 c.Request.TLS 为空，只能依赖 X-Forwarded-Proto。
+func sessionCookieSecure(c *gin.Context) bool {
+	return c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
+// SetSessionCookie 把 JWT 写入 HttpOnly + SameSite=Strict 的会话 Cookie，
+// 前端脚本无法读取，从而降低 XSS 窃取令牌的风险。
+func SetSessionCookie(c *gin.Context, token string) {
+	c.SetSameSite(http.SameSiteStrictMode)
+	c.SetCookie(SessionCookieName, token, SessionMaxAgeSeconds, "/", "", sessionCookieSecure(c), true)
+}
+
+// ClearSessionCookie 通过写入空值 + MaxAge=-1 删除会话 Cookie。
+func ClearSessionCookie(c *gin.Context) {
+	c.SetSameSite(http.SameSiteStrictMode)
+	c.SetCookie(SessionCookieName, "", -1, "/", "", sessionCookieSecure(c), true)
+}
+
 func AuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
@@ -124,7 +152,9 @@ func AuthMiddleware() gin.HandlerFunc {
 		}
 
 		// API请求中不需要认证的路径
+		// /api/sys/logout 放行，保证会话过期后仍能清除 Cookie。
 		if path == "/api/sys/login" ||
+			path == "/api/sys/logout" ||
 			path == "/api/sys/checkMfaCode" ||
 			path == "/api/passkey/status" ||
 			path == "/api/passkey/beginLogin" ||
@@ -133,15 +163,19 @@ func AuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// 验证token
-		tokenString := c.GetHeader("Authorization")
-		if tokenString == "" || !strings.HasPrefix(tokenString, "Bearer ") {
-			c.JSON(http.StatusUnauthorized, models.ErrorResponse(401, "Unauthorized"))
-			c.Abort()
-			return
+		// 优先读取会话 Cookie；没有 Cookie 时回退到 Authorization: Bearer，
+		// 以便脚本化的 API 客户端继续工作。
+		tokenString, err := c.Cookie(SessionCookieName)
+		if err != nil || tokenString == "" {
+			header := c.GetHeader("Authorization")
+			if !strings.HasPrefix(header, "Bearer ") {
+				c.JSON(http.StatusUnauthorized, models.ErrorResponse(401, "Unauthorized"))
+				c.Abort()
+				return
+			}
+			tokenString = strings.TrimPrefix(header, "Bearer ")
 		}
 
-		tokenString = strings.TrimPrefix(tokenString, "Bearer ")
 		claims, err := ParseToken(tokenString)
 		if err != nil {
 			c.JSON(http.StatusUnauthorized, models.ErrorResponse(401, "Invalid token"))
@@ -189,13 +223,15 @@ func CORS(allowedOrigins []string) gin.HandlerFunc {
 }
 
 // originAllowed 判断请求 Origin 是否被允许（大小写不敏感的精确匹配）。
-// 若白名单包含 "*"，则反射回具体 Origin（而非字面量 "*"），从而与凭证模式兼容。
+// "*" 一律拒绝：会话现已改用 Cookie 下发，回显任意 Origin 并允许携带凭证等价于把
+// 面板的认证态开放给任意站点。config.Load 已在启动时拒绝 "*"，这里是纵深防御。
 func originAllowed(origin string, allowed []string) bool {
 	for _, a := range allowed {
-		if a == "*" {
-			return true
+		trimmed := strings.TrimSpace(a)
+		if trimmed == "*" {
+			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(a), origin) {
+		if strings.EqualFold(trimmed, origin) {
 			return true
 		}
 	}

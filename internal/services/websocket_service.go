@@ -12,15 +12,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// wsClient 是单个 WebSocket 订阅者。conn 只由写协程写入，
+// send 是该连接独占的有界发送队列，慢连接不会波及其他订阅者。
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	// closed 由 WebSocketService.mu 保护，用于避免 send 被重复关闭。
+	closed bool
+}
+
 type WebSocketService struct {
-	clients   map[*websocket.Conn]bool
-	broadcast chan []byte
-	tickets   map[string]webSocketTicket
-	mu        sync.RWMutex
+	clients map[*wsClient]bool
+	tickets map[string]webSocketTicket
+	mu      sync.RWMutex
 }
 
 const (
 	maxWebSocketClients = 64
+	// maxClientSendBuffer 为每个连接独立缓冲的最大待发消息数。
+	maxClientSendBuffer = 64
 	webSocketTicketTTL  = time.Minute
 	maxWebSocketTickets = 1024
 )
@@ -31,13 +41,10 @@ type webSocketTicket struct {
 }
 
 func NewWebSocketService() *WebSocketService {
-	ws := &WebSocketService{
-		clients:   make(map[*websocket.Conn]bool),
-		broadcast: make(chan []byte, 256),
-		tickets:   make(map[string]webSocketTicket),
+	return &WebSocketService{
+		clients: make(map[*wsClient]bool),
+		tickets: make(map[string]webSocketTicket),
 	}
-	go ws.run()
-	return ws
 }
 
 func (ws *WebSocketService) IssueTicket(username string) (string, error) {
@@ -76,56 +83,90 @@ func (ws *WebSocketService) ConsumeTicket(ticket string) bool {
 	return ok && time.Now().Before(value.expiresAt)
 }
 
-func (ws *WebSocketService) run() {
-	for {
-		select {
-		case message := <-ws.broadcast:
-			// 广播分支会在写入失败时从 clients 中删除连接，属于写操作，
-			// 必须持有写锁（此前用 RLock 下 delete map 属错误锁纪律）。
-			ws.mu.Lock()
-			for client := range ws.clients {
-				_ = client.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				err := client.WriteMessage(websocket.TextMessage, message)
-				if err != nil {
-					log.Printf("Error writing to client: %v", err)
-					client.Close()
-					delete(ws.clients, client)
-				}
-			}
-			ws.mu.Unlock()
+// removeClient 在锁内摘除连接、关闭发送队列（只关一次），锁外关闭底层连接。
+func (ws *WebSocketService) removeClient(client *wsClient) {
+	ws.mu.Lock()
+	if client.closed {
+		ws.mu.Unlock()
+		return
+	}
+	client.closed = true
+	delete(ws.clients, client)
+	close(client.send)
+	count := len(ws.clients)
+	ws.mu.Unlock()
+
+	_ = client.conn.Close()
+	log.Printf("Client disconnected. Total clients: %d", count)
+}
+
+// writePump 独占该连接的写权限：逐条取出消息并设置 5 秒写超时。
+// 某个客户端卡住只会占住自己的写协程，不会阻塞广播或其他客户端。
+func (ws *WebSocketService) writePump(client *wsClient) {
+	for message := range client.send {
+		_ = client.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := client.conn.WriteMessage(websocket.TextMessage, message); err != nil {
+			log.Printf("Error writing to client: %v", err)
+			ws.removeClient(client)
+			return
 		}
 	}
 }
 
 func (ws *WebSocketService) RegisterClient(conn *websocket.Conn) bool {
+	client := &wsClient{conn: conn, send: make(chan []byte, maxClientSendBuffer)}
+
 	ws.mu.Lock()
-	defer ws.mu.Unlock()
 	if len(ws.clients) >= maxWebSocketClients {
+		ws.mu.Unlock()
 		return false
 	}
-	ws.clients[conn] = true
-	log.Printf("Client connected. Total clients: %d", len(ws.clients))
+	ws.clients[client] = true
+	count := len(ws.clients)
+	ws.mu.Unlock()
+
+	go ws.writePump(client)
+	log.Printf("Client connected. Total clients: %d", count)
 	return true
 }
 
 func (ws *WebSocketService) UnregisterClient(conn *websocket.Conn) {
-	ws.mu.Lock()
-	if _, ok := ws.clients[conn]; ok {
-		delete(ws.clients, conn)
-		conn.Close()
+	ws.mu.RLock()
+	var target *wsClient
+	for client := range ws.clients {
+		if client.conn == conn {
+			target = client
+			break
+		}
 	}
-	count := len(ws.clients)
-	ws.mu.Unlock()
-	log.Printf("Client disconnected. Total clients: %d", count)
+	ws.mu.RUnlock()
+
+	if target == nil {
+		_ = conn.Close()
+		return
+	}
+	ws.removeClient(target)
 }
 
+// BroadcastMessage 按连接扇出消息，绝不阻塞调用方。
+// 已去掉全局广播队列与 fan-out 协程：全局队列只是把阻塞点前移，
+// 且无法隔离慢连接；现在每连接一个有界缓冲，广播仅在读锁下做非阻塞投递。
 func (ws *WebSocketService) BroadcastMessage(message []byte) {
-	select {
-	case ws.broadcast <- message:
-	default:
-		// Dropping a log message is preferable to blocking OCI/background work
-		// when a burst of logs fills the bounded broadcast queue.
-		log.Printf("WebSocket broadcast queue full; dropping log message")
+	ws.mu.RLock()
+	var slow []*wsClient
+	for client := range ws.clients {
+		select {
+		case client.send <- message:
+		default:
+			// 该连接缓冲已满：稍后摘除，避免拖慢整轮广播。
+			slow = append(slow, client)
+		}
+	}
+	ws.mu.RUnlock()
+
+	for _, client := range slow {
+		log.Printf("WebSocket client send queue full; dropping slow client")
+		ws.removeClient(client)
 	}
 }
 

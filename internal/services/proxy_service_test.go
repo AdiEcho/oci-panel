@@ -121,3 +121,15 @@ func TestProxyServiceRoutesRequestsThroughHTTPProxy(t *testing.T) {
 		t.Fatalf("expected reachable proxy with egress IP, got %+v", result)
 	}
 }
+
+// 未保存的代理没有 ID：探测必须自建一次性传输层，不能因 HTTPClient 返回 nil 而崩溃。
+func TestProxyServiceTestWorksWithoutProxyID(t *testing.T) {
+	host, port := startFakeHTTPProxy(t, "198.51.100.9")
+	s := NewProxyService()
+	proxy := &models.ProxyConfig{Protocol: "http", Host: host, Port: port, Enabled: true}
+
+	result := s.Test(context.Background(), proxy, "http://origin.invalid/ip")
+	if !result.Reachable || result.EgressIP != "198.51.100.9" {
+		t.Fatalf("expected reachable proxy without ID, got %+v", result)
+	}
+}

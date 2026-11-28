@@ -22,7 +22,6 @@ export interface ConfigDetails {
   userId: string
   username: string
   region: string
-  fingerprint: string
   keyPath: string
   [key: string]: unknown
 }

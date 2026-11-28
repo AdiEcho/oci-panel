@@ -111,7 +111,7 @@ const handlePasskeyLogin = async () => {
     const beginResponse = await passkeyApi.beginLogin()
     const credentialData = await getPasskeyCredential(beginResponse.data.publicKey)
     const finishResponse = await passkeyApi.finishLogin(credentialData)
-    authStore.setToken(finishResponse.data.token, finishResponse.data.username)
+    await authStore.completeLogin(finishResponse.data.username)
     toast.success('登录成功')
     router.push('/')
   } catch (err: any) {

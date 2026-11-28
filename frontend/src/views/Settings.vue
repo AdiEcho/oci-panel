@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import {
   Info,
   Database,
@@ -63,7 +63,10 @@ const mfaConfig = ref({
 const mfaLoading = ref(false)
 const mfaCode = ref('')
 const showMfaSetup = ref(false)
+const showMfaSecret = ref(false)
 const enablingMfa = ref(false)
+// 只接受 data:image/ 的二维码，避免后端返回外部 URL 时被浏览器直接请求。
+const safeMfaQrSrc = computed(() => (mfaConfig.value.qrCode?.startsWith('data:image/') ? mfaConfig.value.qrCode : ''))
 
 const passkeyConfig = ref({
   enabled: false
@@ -208,6 +211,7 @@ const toggleMfaSetup = async () => {
       mfaConfig.value.secret = ''
       mfaConfig.value.qrCode = ''
       showMfaSetup.value = false
+      showMfaSecret.value = false
       toast.success('MFA 已禁用')
     } catch {
       toast.error('禁用 MFA 失败')
@@ -218,6 +222,7 @@ const toggleMfaSetup = async () => {
       return
     }
     showMfaSetup.value = true
+    showMfaSecret.value = false
     try {
       const response = await sysApi.generateMfaSecret()
       if (response.data) {
@@ -227,12 +232,14 @@ const toggleMfaSetup = async () => {
     } catch {
       toast.error('生成 MFA 密钥失败')
       showMfaSetup.value = false
+      showMfaSecret.value = false
     }
   }
 }
 
 const cancelMfaSetup = () => {
   showMfaSetup.value = false
+  showMfaSecret.value = false
   mfaConfig.value.secret = ''
   mfaConfig.value.qrCode = ''
   mfaCode.value = ''
@@ -250,7 +257,10 @@ const enableMfa = async () => {
       code: mfaCode.value
     })
     mfaConfig.value.enabled = true
+    mfaConfig.value.secret = ''
+    mfaConfig.value.qrCode = ''
     showMfaSetup.value = false
+    showMfaSecret.value = false
     mfaCode.value = ''
     toast.success('MFA 已启用')
   } catch {
@@ -297,6 +307,10 @@ onMounted(() => {
   loadConfig()
   loadTelegramConfig()
   loadAuthStatus()
+})
+
+onUnmounted(() => {
+  showMfaSecret.value = false
 })
 
 const systemInfo = [
@@ -561,15 +575,17 @@ const systemInfo = [
                   请使用 Google Authenticator、Microsoft Authenticator 或其他 TOTP 应用扫描二维码
                 </p>
                 <img
-                  v-if="mfaConfig.qrCode"
-                  :src="mfaConfig.qrCode"
+                  v-if="safeMfaQrSrc"
+                  :src="safeMfaQrSrc"
                   alt="MFA QR Code"
                   class="w-48 h-48 border rounded-lg p-2 bg-white"
                 />
-                <p class="text-xs text-muted-foreground mt-2">
-                  或手动输入密钥:
-                  <code class="bg-secondary px-2 py-1 rounded text-xs">{{ mfaConfig.secret }}</code>
-                </p>
+                <Button variant="outline" size="sm" class="mt-2" @click="showMfaSecret = !showMfaSecret">
+                  {{ showMfaSecret ? '隐藏密钥' : '显示密钥' }}
+                </Button>
+                <code v-if="showMfaSecret" class="bg-secondary px-2 py-1 rounded text-xs mt-2 break-all">
+                  {{ mfaConfig.secret }}
+                </code>
               </div>
               <div>
                 <label class="text-sm font-medium mb-2 block">输入验证码以确认启用</label>

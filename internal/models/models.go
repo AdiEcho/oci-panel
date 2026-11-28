@@ -37,17 +37,16 @@ type OciUserListResponse struct {
 
 // OciConfigDetails 配置详情响应
 type OciConfigDetails struct {
-	UserID      string         `json:"userId"`
-	Username    string         `json:"username"`
-	TenantID    string         `json:"tenantId"`
-	TenantName  string         `json:"tenantName"`
-	Fingerprint string         `json:"fingerprint"`
-	KeyPath     string         `json:"keyPath"`
-	Region      string         `json:"region"`
-	CreateTime  string         `json:"createTime"`
-	Instances   []InstanceInfo `json:"instances"`
-	Volumes     []VolumeInfo   `json:"volumes"`
-	VCNs        []VCNInfo      `json:"vcns"`
+	UserID     string         `json:"userId"`
+	Username   string         `json:"username"`
+	TenantID   string         `json:"tenantId"`
+	TenantName string         `json:"tenantName"`
+	KeyPath    string         `json:"keyPath"`
+	Region     string         `json:"region"`
+	CreateTime string         `json:"createTime"`
+	Instances  []InstanceInfo `json:"instances"`
+	Volumes    []VolumeInfo   `json:"volumes"`
+	VCNs       []VCNInfo      `json:"vcns"`
 }
 
 // InstanceInfo 实例信息

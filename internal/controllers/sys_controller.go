@@ -27,6 +27,7 @@ type SysController struct {
 	mfaChallenges    map[string]mfaChallenge
 	loginMu          sync.Mutex
 	loginFailures    map[string]loginFailure
+	ipLoginLimits    map[string]loginFailure
 }
 
 const (
@@ -37,6 +38,10 @@ const (
 	loginFailureWindow     = time.Minute
 	loginFailureLimit      = 10
 	maxLoginFailureEntries = 4096
+	// 独立的按 IP 限流：比按账号更宽，避免同一出口 IP 误伤，同时拦住随机账号名的喷射。
+	ipFailureWindow     = 5 * time.Minute
+	ipFailureLimit      = 20
+	maxIPFailureEntries = 4096
 )
 
 type mfaChallenge struct {
@@ -47,7 +52,11 @@ type mfaChallenge struct {
 
 type loginFailure struct {
 	windowStart time.Time
-	count       int
+	// lastSeen 在每次失败时刷新，容量已满时据此淘汰最旧的条目。
+	// 随机账号名刷满 map 时，热门账号的 lastSeen 总是最新的，不会被挤掉，
+	// 从而避免“用噪声填满容量来重置计数器”的绕过。
+	lastSeen time.Time
+	count    int
 }
 
 func NewSysController(cfg *config.Config, schedulerService *services.SchedulerService) *SysController {
@@ -56,6 +65,7 @@ func NewSysController(cfg *config.Config, schedulerService *services.SchedulerSe
 		schedulerService: schedulerService,
 		mfaChallenges:    make(map[string]mfaChallenge),
 		loginFailures:    make(map[string]loginFailure),
+		ipLoginLimits:    make(map[string]loginFailure),
 	}
 }
 
@@ -65,12 +75,16 @@ type LoginRequest struct {
 }
 
 type LoginResponse struct {
-	Token          string `json:"token"`
-	Username       string `json:"username"`
 	NeedMFA        bool   `json:"needMfa"`
 	NeedPasskey    bool   `json:"needPasskey"`
 	PasskeyEnabled bool   `json:"passkeyEnabled"`
-	MFATicket      string `json:"mfaTicket,omitempty"`
+	MFATicket      string `json:"mfaTicket"`
+	Username       string `json:"username"`
+}
+
+// AuthSessionResponse 是登录完成类接口的响应体：只告知账号名，令牌通过 Cookie 下发。
+type AuthSessionResponse struct {
+	Username string `json:"username"`
 }
 
 func (sc *SysController) issueMFAChallenge(account string) (string, error) {
@@ -138,13 +152,7 @@ func (sc *SysController) loginRateLimited(account string) bool {
 	if sc.loginFailures == nil {
 		sc.loginFailures = make(map[string]loginFailure)
 	}
-	for key, failure := range sc.loginFailures {
-		if now.Sub(failure.windowStart) >= loginFailureWindow {
-			delete(sc.loginFailures, key)
-		}
-	}
-	failure, ok := sc.loginFailures[account]
-	return ok && now.Sub(failure.windowStart) < loginFailureWindow && failure.count >= loginFailureLimit
+	return failureLimitedLocked(sc.loginFailures, account, loginFailureWindow, loginFailureLimit, now)
 }
 
 func (sc *SysController) recordLoginFailure(account string) {
@@ -155,16 +163,7 @@ func (sc *SysController) recordLoginFailure(account string) {
 	if sc.loginFailures == nil {
 		sc.loginFailures = make(map[string]loginFailure)
 	}
-	failure, ok := sc.loginFailures[account]
-	if !ok || now.Sub(failure.windowStart) >= loginFailureWindow {
-		if len(sc.loginFailures) >= maxLoginFailureEntries {
-			return
-		}
-		sc.loginFailures[account] = loginFailure{windowStart: now, count: 1}
-		return
-	}
-	failure.count++
-	sc.loginFailures[account] = failure
+	addFailureLocked(sc.loginFailures, account, loginFailureWindow, maxLoginFailureEntries, now)
 }
 
 func (sc *SysController) clearLoginFailures(account string) {
@@ -173,14 +172,96 @@ func (sc *SysController) clearLoginFailures(account string) {
 	sc.loginMu.Unlock()
 }
 
+// ipLoginRateLimited / recordIPLoginFailure / clearIPLoginFailures 使用与账号限流
+// 相同的 loginMu 和清理逻辑，只是窗口和阈值独立。
+// 注意：Gin 的 c.ClientIP() 是否采用 X-Forwarded-For 取决于 trusted proxies 配置，
+// 这里沿用项目现有配置不动。
+func (sc *SysController) ipLoginRateLimited(ip string) bool {
+	now := time.Now()
+	sc.loginMu.Lock()
+	defer sc.loginMu.Unlock()
+
+	if sc.ipLoginLimits == nil {
+		sc.ipLoginLimits = make(map[string]loginFailure)
+	}
+	return failureLimitedLocked(sc.ipLoginLimits, ip, ipFailureWindow, ipFailureLimit, now)
+}
+
+func (sc *SysController) recordIPLoginFailure(ip string) {
+	now := time.Now()
+	sc.loginMu.Lock()
+	defer sc.loginMu.Unlock()
+
+	if sc.ipLoginLimits == nil {
+		sc.ipLoginLimits = make(map[string]loginFailure)
+	}
+	addFailureLocked(sc.ipLoginLimits, ip, ipFailureWindow, maxIPFailureEntries, now)
+}
+
+func (sc *SysController) clearIPLoginFailures(ip string) {
+	sc.loginMu.Lock()
+	delete(sc.ipLoginLimits, ip)
+	sc.loginMu.Unlock()
+}
+
+// pruneFailuresLocked 删除已超出窗口的条目，调用方必须已持有 loginMu。
+func pruneFailuresLocked(failures map[string]loginFailure, window time.Duration, now time.Time) {
+	for key, failure := range failures {
+		if now.Sub(failure.windowStart) >= window {
+			delete(failures, key)
+		}
+	}
+}
+
+// evictOldestFailureLocked 淘汰 lastSeen 最旧的条目，调用方必须已持有 loginMu。
+func evictOldestFailureLocked(failures map[string]loginFailure) {
+	oldestKey := ""
+	var oldest time.Time
+	for key, failure := range failures {
+		if oldestKey == "" || failure.lastSeen.Before(oldest) {
+			oldestKey = key
+			oldest = failure.lastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(failures, oldestKey)
+	}
+}
+
+// failureLimitedLocked 先清理过期条目，再判断指定 key 是否已触发限流。
+func failureLimitedLocked(failures map[string]loginFailure, key string, window time.Duration, limit int, now time.Time) bool {
+	pruneFailuresLocked(failures, window, now)
+	failure, ok := failures[key]
+	return ok && now.Sub(failure.windowStart) < window && failure.count >= limit
+}
+
+// addFailureLocked 在窗口内累加失败次数；容量已满时按 lastSeen 淘汰最旧条目，
+// 绝不随机丢弃条目（否则数量洪泛可把热门账号的计数清掉）。
+func addFailureLocked(failures map[string]loginFailure, key string, window time.Duration, maxEntries int, now time.Time) {
+	pruneFailuresLocked(failures, window, now)
+	if failure, ok := failures[key]; ok {
+		failure.count++
+		failure.lastSeen = now
+		failures[key] = failure
+		return
+	}
+	if len(failures) >= maxEntries {
+		evictOldestFailureLocked(failures)
+	}
+	failures[key] = loginFailure{windowStart: now, count: 1, lastSeen: now}
+}
+
 func (sc *SysController) Login(c *gin.Context) {
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
 		return
 	}
-	if sc.loginRateLimited(req.Account) {
-		c.JSON(http.StatusTooManyRequests, models.ErrorResponse(429, "Too many login attempts; try again later"))
+	// 两个限流器都要检查；分别调用保证两者都完成过期清理。
+	accountLimited := sc.loginRateLimited(req.Account)
+	ipLimited := sc.ipLoginRateLimited(c.ClientIP())
+	if accountLimited || ipLimited {
+		c.JSON(http.StatusTooManyRequests, models.ErrorResponse(429, "登录尝试过于频繁，请稍后再试"))
 		return
 	}
 
@@ -190,10 +271,12 @@ func (sc *SysController) Login(c *gin.Context) {
 	passwordOK := middleware.VerifyPassword(sc.cfg.Web.Password, req.Password)
 	if !accountOK || !passwordOK {
 		sc.recordLoginFailure(req.Account)
+		sc.recordIPLoginFailure(c.ClientIP())
 		c.JSON(http.StatusUnauthorized, models.ErrorResponse(401, "Invalid credentials"))
 		return
 	}
 	sc.clearLoginFailures(req.Account)
+	sc.clearIPLoginFailures(c.ClientIP())
 
 	db := database.GetDB()
 	mfaEnabled := false
@@ -220,12 +303,11 @@ func (sc *SysController) Login(c *gin.Context) {
 			}
 		}
 		c.JSON(http.StatusOK, models.SuccessResponse(LoginResponse{
-			Token:          "",
-			Username:       req.Account,
 			NeedMFA:        mfaEnabled,
 			NeedPasskey:    passkeyEnabled,
 			PasskeyEnabled: passkeyEnabled,
 			MFATicket:      mfaTicket,
+			Username:       req.Account,
 		}, "Additional verification required"))
 		return
 	}
@@ -236,11 +318,19 @@ func (sc *SysController) Login(c *gin.Context) {
 		return
 	}
 
+	// 令牌只写入 HttpOnly Cookie，绝不出现在响应体中。
+	middleware.SetSessionCookie(c, token)
 	c.JSON(http.StatusOK, models.SuccessResponse(LoginResponse{
-		Token:    token,
-		Username: req.Account,
 		NeedMFA:  false,
+		Username: req.Account,
 	}, "Login successful"))
+}
+
+// Logout 清除会话 Cookie；该路由在 AuthMiddleware 的公开名单里，
+// 因此过期会话也能安全退出。
+func (sc *SysController) Logout(c *gin.Context) {
+	middleware.ClearSessionCookie(c)
+	c.JSON(http.StatusOK, models.SuccessResponse(nil, "已退出登录"))
 }
 
 type GlanceResponse struct {
@@ -446,9 +536,9 @@ func (sc *SysController) CheckMfaCode(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, models.SuccessResponse(LoginResponse{
-		Token:    token,
+	// 令牌只写入 HttpOnly Cookie，响应体只返回账号名供前端展示。
+	middleware.SetSessionCookie(c, token)
+	c.JSON(http.StatusOK, models.SuccessResponse(AuthSessionResponse{
 		Username: sc.cfg.Web.Account,
-		NeedMFA:  false,
 	}, "MFA verification successful"))
 }

@@ -1,8 +1,14 @@
 import axios from 'axios'
 import { toast } from '@/composables/useToast'
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** 跳过 401 全局登出跳转（用于登录前的会话探测等场景）。 */
+    skipAuthRedirect?: boolean
+  }
+}
+
 interface ApiAuth {
-  getToken: () => string
   onUnauthorized: () => void
 }
 
@@ -13,26 +19,15 @@ export function configureApiAuth(handlers: ApiAuth) {
   auth = handlers
 }
 
+// 会话 JWT 由服务端写入 HttpOnly Cookie，前端不再持有也不发送 Authorization 头。
 const api = axios.create({
   baseURL: '/api',
   timeout: 30000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json'
   }
 })
-
-api.interceptors.request.use(
-  config => {
-    const token = auth?.getToken()
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`
-    }
-    return config
-  },
-  error => {
-    return Promise.reject(error)
-  }
-)
 
 api.interceptors.response.use(
   response => {
@@ -49,7 +44,9 @@ api.interceptors.response.use(
       const { status, data } = error.response
 
       if (status === 401) {
-        auth?.onUnauthorized()
+        if (!error.config?.skipAuthRedirect) {
+          auth?.onUnauthorized()
+        }
         return Promise.reject(new Error('登录已过期，请重新登录'))
       }
 

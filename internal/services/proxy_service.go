@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/adiecho/oci-panel/internal/models"
+	"github.com/adiecho/oci-panel/internal/util"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -136,6 +137,21 @@ type ProxyTestResult struct {
 	Message   string `json:"message"`
 }
 
+// proxyTestMaxRedirects 代理测试允许的最大重定向跳数。
+const proxyTestMaxRedirects = 5
+
+// validateTestRedirect 对重定向的每一跳复用目标地址校验，
+// 防止外部主机通过 302 把请求引向元数据或内网地址。
+func validateTestRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= proxyTestMaxRedirects {
+		return fmt.Errorf("重定向次数过多")
+	}
+	if _, err := util.ValidateTargetURL(req.URL.String()); err != nil {
+		return fmt.Errorf("重定向目标不被允许：%w", err)
+	}
+	return nil
+}
+
 // Test 通过代理请求测试地址（默认返回出口 IP 的纯文本接口），
 // 先探测代理端口连通性，便于区分「代理不可达」与「目标站点不可达」。
 func (s *ProxyService) Test(ctx context.Context, p *models.ProxyConfig, target string) ProxyTestResult {
@@ -149,6 +165,16 @@ func (s *ProxyService) Test(ctx context.Context, p *models.ProxyConfig, target s
 		target = defaultTestURL
 	}
 
+	// 代理拨号与目标请求都要校验：前者拦住元数据段，后者阻止把面板当 SSRF 跳板。
+	if err := util.ValidateProxyHost(ctx, p.Host); err != nil {
+		return ProxyTestResult{Message: "代理地址不被允许：" + err.Error()}
+	}
+	validTarget, err := util.ValidateTargetURL(target)
+	if err != nil {
+		return ProxyTestResult{Message: "测试地址不被允许：" + err.Error()}
+	}
+	target = validTarget
+
 	dialer := &net.Dialer{Timeout: proxyDialTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", ProxyAddress(p))
 	if err != nil {
@@ -160,6 +186,15 @@ func (s *ProxyService) Test(ctx context.Context, p *models.ProxyConfig, target s
 	if err != nil {
 		return ProxyTestResult{Message: fmt.Sprintf("代理初始化失败：%v", err)}
 	}
+	// 未保存的表单没有 ID，HTTPClient 按设计返回 nil；探测需要一次性传输层。
+	if client == nil {
+		transport, err := buildProxyTransport(p)
+		if err != nil {
+			return ProxyTestResult{Message: fmt.Sprintf("代理初始化失败：%v", err)}
+		}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{Transport: transport}
+	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, proxyTestTimeout)
 	defer cancel()
@@ -169,8 +204,16 @@ func (s *ProxyService) Test(ctx context.Context, p *models.ProxyConfig, target s
 		return ProxyTestResult{Message: fmt.Sprintf("测试地址无效：%v", err)}
 	}
 
+	// 逐跳校验重定向：仅校验初始地址时，攻击者可用 http://外部主机/ 返回 302
+	// 指向 169.254.169.254，由 client 自动跟随绕过首轮检查。
+	// 这里基于缓存的 transport 派生一次性 client，不影响 OCI API 调用的缓存实例。
+	testClient := &http.Client{
+		Transport:     client.Transport,
+		CheckRedirect: validateTestRedirect,
+	}
+
 	start := time.Now()
-	resp, err := client.Do(req)
+	resp, err := testClient.Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		return ProxyTestResult{LatencyMs: latency, Message: fmt.Sprintf("代理请求失败：%v", err)}

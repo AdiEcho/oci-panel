@@ -103,12 +103,6 @@ const savePasswordExpiry = async () => {
         </div>
       </div>
       <div class="space-y-1">
-        <label class="text-muted-foreground text-xs uppercase tracking-wide">指纹</label>
-        <div class="bg-muted/50 p-3 rounded-lg">
-          <code class="text-xs font-mono break-all">{{ configDetails.fingerprint }}</code>
-        </div>
-      </div>
-      <div class="space-y-1">
         <label class="text-muted-foreground text-xs uppercase tracking-wide">密钥文件</label>
         <p class="text-sm">{{ configDetails.keyPath }}</p>
       </div>

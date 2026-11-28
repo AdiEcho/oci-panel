@@ -50,7 +50,7 @@ const connectWebSocket = async () => {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
 
   try {
-    if (!authStore.token) {
+    if (!authStore.isAuthenticated) {
       toast.error('未登录，无法连接日志流')
       return
     }

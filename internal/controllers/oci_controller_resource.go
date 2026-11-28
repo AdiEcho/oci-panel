@@ -32,17 +32,16 @@ func (oc *OciController) GetConfigDetails(c *gin.Context) {
 	}
 
 	details := models.OciConfigDetails{
-		UserID:      user.ID,
-		Username:    user.Username,
-		TenantID:    user.OciTenantID,
-		TenantName:  user.TenantName,
-		Fingerprint: user.OciFingerprint,
-		KeyPath:     filepath.Base(user.OciKeyPath),
-		Region:      user.OciRegion,
-		CreateTime:  user.CreateTime.Format("2006-01-02 15:04:05"),
-		Instances:   []models.InstanceInfo{},
-		Volumes:     []models.VolumeInfo{},
-		VCNs:        []models.VCNInfo{},
+		UserID:     user.ID,
+		Username:   user.Username,
+		TenantID:   user.OciTenantID,
+		TenantName: user.TenantName,
+		KeyPath:    filepath.Base(user.OciKeyPath),
+		Region:     user.OciRegion,
+		CreateTime: user.CreateTime.Format("2006-01-02 15:04:05"),
+		Instances:  []models.InstanceInfo{},
+		Volumes:    []models.VolumeInfo{},
+		VCNs:       []models.VCNInfo{},
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(details, "Success"))
