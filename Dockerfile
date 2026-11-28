@@ -1,5 +1,6 @@
 # Stage 1: Build frontend
-FROM node:24.22.2-alpine AS frontend-builder
+# 产物是平台无关的静态文件，固定用构建机架构执行，多架构构建时只跑一次
+FROM --platform=$BUILDPLATFORM node:24.22.2-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --ignore-scripts

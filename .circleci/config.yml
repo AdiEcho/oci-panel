@@ -1,0 +1,95 @@
+version: 2.1
+
+# Triggers on every push.
+# - Pushes a commit-SHA tag (first 8 chars) on every branch.
+# - Also updates :latest when the branch is "master".
+#
+# Required project environment variables (Project Settings → Environment Variables):
+#   DOCKERHUB_USERNAME  — Docker Hub username
+#   DOCKERHUB_TOKEN     — Docker Hub access token (Read & Write)
+
+jobs:
+  build-and-push:
+    machine:
+      image: ubuntu-2404:current
+    # Increase to large (4 vCPU / 16 GB) if builds time out.
+    resource_class: medium
+    environment:
+      IMAGE: adiecho/oci-panel
+    steps:
+      - checkout
+
+      - run:
+          name: Set up buildx and QEMU
+          command: |
+            set -euo pipefail
+            docker version
+
+            # Install buildx plugin if the image ships without it.
+            if ! docker buildx version >/dev/null 2>&1; then
+              mkdir -p "$HOME/.docker/cli-plugins"
+              bx_ver=$(curl -fsSL https://api.github.com/repos/docker/buildx/releases/latest \
+                | grep -m1 '"tag_name"' | cut -d'"' -f4)
+              curl -fsSL \
+                "https://github.com/docker/buildx/releases/download/${bx_ver}/buildx-${bx_ver}.linux-amd64" \
+                -o "$HOME/.docker/cli-plugins/docker-buildx"
+              chmod +x "$HOME/.docker/cli-plugins/docker-buildx"
+            fi
+            docker buildx version
+
+            # The default docker driver cannot push multi-platform manifests;
+            # docker-container driver is required.
+            docker buildx create --name multiarch --driver docker-container --use
+            docker buildx inspect --bootstrap
+
+            # arm64 stages on an amd64 host need binfmt emulation.
+            docker run --privileged --rm tonistiigi/binfmt --install arm64
+
+      - run:
+          name: Log in to Docker Hub
+          command: |
+            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      - run:
+          name: Build and push
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+
+            SHORT_SHA="${CIRCLE_SHA1:0:8}"
+
+            # Always tag with the commit SHA so every commit gets its own image.
+            TAGS="-t ${IMAGE}:${SHORT_SHA}"
+
+            # Also move :latest forward when building the default branch.
+            if [ "${CIRCLE_BRANCH}" = "master" ]; then
+              TAGS="${TAGS} -t ${IMAGE}:latest"
+            fi
+
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --push \
+              --provenance=false \
+              --label "org.opencontainers.image.source=https://github.com/AdiEcho/oci-panel" \
+              --label "org.opencontainers.image.revision=${CIRCLE_SHA1}" \
+              --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+              --cache-to  "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+              ${TAGS} \
+              .
+
+      - run:
+          name: Verify manifest platforms
+          command: |
+            set -euo pipefail
+            SHORT_SHA="${CIRCLE_SHA1:0:8}"
+            docker buildx imagetools inspect "${IMAGE}:${SHORT_SHA}"
+            for arch in amd64 arm64; do
+              docker buildx imagetools inspect "${IMAGE}:${SHORT_SHA}" \
+                | grep -q "linux/${arch}" \
+                || { echo "missing linux/${arch}"; exit 1; }
+            done
+
+workflows:
+  build:
+    jobs:
+      - build-and-push

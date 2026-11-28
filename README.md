@@ -104,6 +104,17 @@ oci-panel.exe
 
 `docker-compose.yml` 默认只把服务发布到宿主机 `127.0.0.1:8999`，适合由宿主机 Nginx 反代并在 Nginx 处终止 HTTPS。请保留这个绑定地址，避免绕过 Nginx 直接暴露管理面板；Nginx 反代 WebSocket 时需要转发 `Upgrade` 和 `Connection` 请求头。
 
+### 自动构建镜像（CircleCI）
+
+`.circleci/config.yml` 在每次 push 时构建 `linux/amd64` 与 `linux/arm64` 并推送 `adiecho/oci-panel:latest`，另用 `:buildcache` 标签做 registry 层缓存。
+
+1. 在 CircleCI 中连接本仓库并创建项目。
+2. Project Settings → Environment Variables 添加：
+   - `DOCKERHUB_USERNAME`：Docker Hub 用户名。
+   - `DOCKERHUB_TOKEN`：Docker Hub Access Token（Read & Write）。
+3. 确保 Docker Hub 上已创建 `adiecho/oci-panel` 仓库。
+4. 建议在 Project Settings → Advanced 打开 Auto-cancel redundant workflows，避免多次 push 并发推送时旧提交的构建覆盖 `latest`。
+
 ## 开发
 
 ### 前端开发
