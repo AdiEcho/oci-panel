@@ -14,7 +14,6 @@ import (
 	"github.com/adiecho/oci-panel/internal/util"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/oracle/oci-go-sdk/v65/core"
 )
 
 // oci_controller_config.go — OCI 配置（账号凭据）的列表/增删改与 API 私钥上传。
@@ -53,89 +52,29 @@ func (oc *OciController) UserPage(c *gin.Context) {
 	query.Order("create_time DESC").Limit(req.PageSize).Offset(offset).Find(&users)
 
 	responseList := make([]models.OciUserListResponse, len(users))
-	cacheEnabled := oc.schedulerService.IsCacheEnabled()
 
-	if cacheEnabled {
-		// 从数据库缓存读取
-		for i, user := range users {
-			tenantCreateTime := ""
-			if user.TenantCreateTime != nil {
-				tenantCreateTime = user.TenantCreateTime.Format("2006-01-02 15:04:05")
-			}
-			responseList[i] = models.OciUserListResponse{
-				ID:               user.ID,
-				Username:         user.Username,
-				TenantName:       user.TenantName,
-				TenantCreateTime: tenantCreateTime,
-				OciTenantID:      user.OciTenantID,
-				OciRegion:        user.OciRegion,
-				CreateTime:       user.CreateTime.Format("2006-01-02 15:04:05"),
-				InstanceCount:    0,
-				RunningInstances: 0,
-			}
-
-			cache, err := oc.schedulerService.GetConfigCache(user.ID)
-			if err == nil {
-				responseList[i].InstanceCount = cache.InstanceCount
-				responseList[i].RunningInstances = cache.RunningInstances
-			}
+	// 列表页统一从 DB 缓存读取实例数，不发起实时 OCI 调用，确保分页响应始终是毫秒级。
+	// 实例数由后台 scheduler 周期刷新；未启用缓存或尚无缓存时显示 0，
+	// 用户可通过「详情」页或手动刷新缓存获取最新数据。
+	for i, user := range users {
+		tenantCreateTime := ""
+		if user.TenantCreateTime != nil {
+			tenantCreateTime = user.TenantCreateTime.Format("2006-01-02 15:04:05")
 		}
-	} else {
-		// 实时获取（并发）
-		type instanceCountResult struct {
-			index            int
-			instanceCount    int
-			runningInstances int
+		responseList[i] = models.OciUserListResponse{
+			ID:               user.ID,
+			Username:         user.Username,
+			TenantName:       user.TenantName,
+			TenantCreateTime: tenantCreateTime,
+			OciTenantID:      user.OciTenantID,
+			OciRegion:        user.OciRegion,
+			CreateTime:       user.CreateTime.Format("2006-01-02 15:04:05"),
+			InstanceCount:    0,
+			RunningInstances: 0,
 		}
-		resultChan := make(chan instanceCountResult, len(users))
-
-		// 实时统计：并发查询每个配置的实例数，但限制并发上限并加超时，
-		// 避免配置很多时对 OCI 瞬间发起大量请求或因单个 ListInstances 挂起而长时间阻塞。
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		sem := make(chan struct{}, 8)
-		for i, user := range users {
-			idx, u := i, user
-			sem <- struct{}{}
-			util.Go("UserPage.count", func() {
-				defer func() { <-sem }()
-				result := instanceCountResult{index: idx}
-				// 保证无论是否 panic 都向 channel 发送一个结果，否则下方按数量读取的循环会死锁。
-				defer func() { resultChan <- result }()
-				instances, err := oc.ociService.ListInstances(ctx, &u, u.OciTenantID)
-				if err == nil {
-					result.instanceCount = len(instances)
-					for _, inst := range instances {
-						if inst.LifecycleState == core.InstanceLifecycleStateRunning {
-							result.runningInstances++
-						}
-					}
-				}
-			})
-		}
-
-		for i, user := range users {
-			tenantCreateTime := ""
-			if user.TenantCreateTime != nil {
-				tenantCreateTime = user.TenantCreateTime.Format("2006-01-02 15:04:05")
-			}
-			responseList[i] = models.OciUserListResponse{
-				ID:               user.ID,
-				Username:         user.Username,
-				TenantName:       user.TenantName,
-				TenantCreateTime: tenantCreateTime,
-				OciTenantID:      user.OciTenantID,
-				OciRegion:        user.OciRegion,
-				CreateTime:       user.CreateTime.Format("2006-01-02 15:04:05"),
-				InstanceCount:    0,
-				RunningInstances: 0,
-			}
-		}
-
-		for i := 0; i < len(users); i++ {
-			result := <-resultChan
-			responseList[result.index].InstanceCount = result.instanceCount
-			responseList[result.index].RunningInstances = result.runningInstances
+		if cache, err := oc.schedulerService.GetConfigCache(user.ID); err == nil {
+			responseList[i].InstanceCount = cache.InstanceCount
+			responseList[i].RunningInstances = cache.RunningInstances
 		}
 	}
 

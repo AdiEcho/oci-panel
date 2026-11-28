@@ -100,14 +100,16 @@ const initDetails = async (config: Config) => {
   trafficForm.value = { instanceId: '', vnicId: '', startTime: '', endTime: '' }
   loadingDetails.value = true
   try {
+    // details() 只读 DB，毫秒级完成；拿到基本信息后立即显示抽屉。
+    // loadTenant() 需要多个 OCI 网络请求，放到后台异步执行，不阻塞抽屉展示。
     const response = await ociApi.details(config.id)
     configDetails.value = response.data
-    await loadTenant()
+    loadingDetails.value = false
+    loadTenant()
   } catch (error: any) {
     toast.error(error.message || '加载配置详情失败')
-    close()
-  } finally {
     loadingDetails.value = false
+    close()
   }
 }
 

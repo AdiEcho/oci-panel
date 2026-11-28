@@ -473,7 +473,6 @@ const viewConfigDetails = (config: Config) => {
 
 onMounted(() => {
   loadConfigs()
-  loadProxies()
 })
 
 const headerRef = ref<HTMLElement>()
@@ -556,7 +555,7 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
               :key="config.id"
               v-motion
               :initial="{ opacity: 0, x: -20 }"
-              :enter="{ opacity: 1, x: 0, transition: { delay: 50 * index } }"
+              :enter="{ opacity: 1, x: 0, transition: { delay: Math.min(50 * index, 300) } }"
             >
               <TableCell>
                 <Checkbox
