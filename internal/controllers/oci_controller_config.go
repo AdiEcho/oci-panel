@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -155,17 +156,23 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		CreateTime:     time.Now(),
 	}
 
-	// 获取真正的租户名称和创建时间
+	// 先用一次真实请求校验凭据、区域与代理是否可用，避免保存后所有操作才报错。
 	ctx := context.Background()
 	tenantInfo, err := oc.ociService.GetTenantInfo(ctx, &user)
-	if err == nil && tenantInfo != nil {
-		if tenantInfo.Name != "" {
-			user.TenantName = tenantInfo.Name
-		}
-		if tenantInfo.CreateTime != "" {
-			if parsedTime, err := time.Parse("2006-01-02 15:04:05", tenantInfo.CreateTime); err == nil {
-				user.TenantCreateTime = &parsedTime
-			}
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "凭据校验失败: "+err.Error()))
+		return
+	}
+	if tenantInfo == nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "凭据校验失败: 租户信息为空"))
+		return
+	}
+	if tenantInfo.Name != "" {
+		user.TenantName = tenantInfo.Name
+	}
+	if tenantInfo.CreateTime != "" {
+		if parsedTime, err := time.Parse("2006-01-02 15:04:05", tenantInfo.CreateTime); err == nil {
+			user.TenantCreateTime = &parsedTime
 		}
 	}
 
@@ -249,11 +256,20 @@ func (oc *OciController) RemoveCfg(c *gin.Context) {
 		return
 	}
 
+	keyFailures := 0
 	for _, user := range users {
-		if user.OciKeyPath != "" {
-			if keyPath, err := util.KeyFilePath(user.OciKeyPath); err == nil {
-				_ = os.Remove(keyPath)
-			}
+		if user.OciKeyPath == "" {
+			continue
+		}
+		keyPath, err := util.KeyFilePath(user.OciKeyPath)
+		if err != nil {
+			keyFailures++
+			continue
+		}
+		// 文件不存在视为已清理；其余错误（权限等）要告知用户，不能静默。
+		if err := os.Remove(keyPath); err != nil && !os.IsNotExist(err) {
+			keyFailures++
+			log.Printf("删除密钥文件失败 %s: %v", keyPath, err)
 		}
 	}
 
@@ -265,7 +281,12 @@ func (oc *OciController) RemoveCfg(c *gin.Context) {
 		oc.ociService.InvalidateClientCache(user.ID)
 	}
 
-	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Deleted successfully"))
+	msg := "配置已删除"
+	if keyFailures > 0 {
+		msg = fmt.Sprintf("配置已删除，%d 个密钥文件删除失败", keyFailures)
+	}
+
+	c.JSON(http.StatusOK, models.SuccessResponse(nil, msg))
 }
 
 func (oc *OciController) UploadKey(c *gin.Context) {

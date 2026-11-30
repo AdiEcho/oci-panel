@@ -105,3 +105,55 @@ func TestWaitForStateDoesNotWaitAfterFinalAttempt(t *testing.T) {
 		t.Fatal("waited after exhausting attempts")
 	}
 }
+
+func TestWaitForDeletedNotFound(t *testing.T) {
+	ok := waitForDeleted(context.Background(), 5, 0, func() (int, error) {
+		return 0, mockServiceError{statusCode: 404, code: "NotAuthorizedOrNotFound"}
+	}, func(int) bool { return false })
+	if !ok {
+		t.Fatal("404 should count as deleted")
+	}
+}
+
+func TestWaitForDeletedTerminated(t *testing.T) {
+	calls := 0
+	ok := waitForDeleted(context.Background(), 10, 0, func() (int, error) {
+		calls++
+		if calls < 3 {
+			return 1, nil
+		}
+		return 2, nil
+	}, func(n int) bool { return n >= 2 })
+	if !ok {
+		t.Fatal("expected terminated")
+	}
+	if calls != 3 {
+		t.Errorf("calls = %d, want 3", calls)
+	}
+}
+
+func TestWaitForDeletedExhaustsAttempts(t *testing.T) {
+	calls := 0
+	ok := waitForDeleted(context.Background(), 4, 0, func() (int, error) {
+		calls++
+		return 1, errors.New("still available")
+	}, func(int) bool { return false })
+	if ok {
+		t.Fatal("expected not deleted")
+	}
+	if calls != 4 {
+		t.Errorf("calls = %d, want 4", calls)
+	}
+}
+
+func TestIsConflictError(t *testing.T) {
+	if !isConflictError(mockServiceError{statusCode: 409}) {
+		t.Fatal("409 should be conflict")
+	}
+	if isConflictError(mockServiceError{statusCode: 404}) {
+		t.Fatal("404 is not conflict")
+	}
+	if isConflictError(errors.New("plain")) {
+		t.Fatal("plain error is not conflict")
+	}
+}

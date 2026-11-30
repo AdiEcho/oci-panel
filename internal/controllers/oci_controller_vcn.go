@@ -6,7 +6,6 @@ import (
 
 	"github.com/adiecho/oci-panel/internal/models"
 	"github.com/adiecho/oci-panel/internal/services"
-	"github.com/adiecho/oci-panel/internal/util"
 	"github.com/gin-gonic/gin"
 )
 
@@ -146,7 +145,7 @@ func (oc *OciController) CreateVcn(c *gin.Context) {
 		return
 	}
 
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.ConfigID) })
+	oc.schedulerService.RefreshCacheAsync(req.ConfigID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(vcn, "VCN创建成功"))
 }

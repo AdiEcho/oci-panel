@@ -212,7 +212,7 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 	// SPA fallback - 前端路由交还 index.html；/api 下未匹配的接口必须返回 JSON 404，
 	// 否则 200 + HTML 会被前端 axios 当成成功响应。
 	r.NoRoute(func(c *gin.Context) {
-		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+		if strings.HasPrefix(c.Request.URL.Path, "/api") {
 			c.JSON(http.StatusNotFound, models.ErrorResponse(404, "接口不存在: "+c.Request.URL.Path))
 			return
 		}

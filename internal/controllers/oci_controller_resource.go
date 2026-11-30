@@ -3,12 +3,13 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"path/filepath"
 
 	"github.com/adiecho/oci-panel/internal/models"
 	"github.com/adiecho/oci-panel/internal/services"
-	"github.com/adiecho/oci-panel/internal/util"
 	"github.com/gin-gonic/gin"
 )
 
@@ -52,6 +53,26 @@ type GetResourceRequest struct {
 	ClearCache bool   `json:"clearCache"`
 }
 
+// refreshCache 同步重建缓存。只有调用方请求的资源刷新失败时才返回错误，
+// 避免某类资源（如 VCN）权限不足拖垮实例列表。
+func (oc *OciController) refreshCache(c *gin.Context, configID, resource string) bool {
+	err := oc.schedulerService.UpdateConfigCache(configID)
+	if err == nil {
+		return true
+	}
+	var ce *services.CacheRefreshError
+	if errors.As(err, &ce) {
+		if e, ok := ce.Failures[resource]; ok {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "刷新缓存失败: "+e.Error()))
+			return false
+		}
+		log.Printf("缓存刷新部分失败 config=%s: %v", configID, err)
+		return true
+	}
+	c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "刷新缓存失败: "+err.Error()))
+	return false
+}
+
 // GetConfigInstances 获取配置的实例列表
 func (oc *OciController) GetConfigInstances(c *gin.Context) {
 	var req GetResourceRequest
@@ -66,8 +87,8 @@ func (oc *OciController) GetConfigInstances(c *gin.Context) {
 	}
 
 	// 如果需要刷新缓存，先更新
-	if req.ClearCache {
-		oc.schedulerService.UpdateConfigCache(req.ConfigID)
+	if req.ClearCache && !oc.refreshCache(c, req.ConfigID, "instances") {
+		return
 	}
 
 	bwService := services.GetBandwidth500Service(oc.ociService)
@@ -91,12 +112,14 @@ func (oc *OciController) GetConfigInstances(c *gin.Context) {
 
 	instances := []models.InstanceInfo{}
 	instanceList, err := oc.ociService.ListInstances(ctx, &user, compartmentId)
-	if err == nil {
-		// 并发获取各实例详情（带并发上限），替代此前逐实例串行的 N×(6~8) 往返。
-		instances = oc.ociService.GetInstancesDetailsConcurrent(ctx, &user, instanceList)
-		// 实时分支统一附加 500Mbps 状态摘要
-		instances = bwService.DecorateInstances(ctx, &user, instances)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
+		return
 	}
+	// 并发获取各实例详情（带并发上限），替代此前逐实例串行的 N×(6~8) 往返。
+	instances = oc.ociService.GetInstancesDetailsConcurrent(ctx, &user, instanceList)
+	// 实时分支统一附加 500Mbps 状态摘要
+	instances = bwService.DecorateInstances(ctx, &user, instances)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(instances, "Success"))
 }
@@ -109,8 +132,8 @@ func (oc *OciController) GetConfigVolumes(c *gin.Context) {
 		return
 	}
 
-	if req.ClearCache {
-		oc.schedulerService.UpdateConfigCache(req.ConfigID)
+	if req.ClearCache && !oc.refreshCache(c, req.ConfigID, "volumes") {
+		return
 	}
 
 	// 尝试从数据库缓存获取
@@ -151,8 +174,8 @@ func (oc *OciController) GetConfigVCNs(c *gin.Context) {
 		return
 	}
 
-	if req.ClearCache {
-		oc.schedulerService.UpdateConfigCache(req.ConfigID)
+	if req.ClearCache && !oc.refreshCache(c, req.ConfigID, "vcns") {
+		return
 	}
 
 	// 尝试从数据库缓存获取
@@ -194,7 +217,7 @@ func (oc *OciController) ClearConfigCache(c *gin.Context) {
 	}
 
 	// 重新获取并更新缓存
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.ConfigID) })
+	oc.schedulerService.RefreshCacheAsync(req.ConfigID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Cache refresh started"))
 }
@@ -207,8 +230,8 @@ func (oc *OciController) GetTenantInfo(c *gin.Context) {
 		return
 	}
 
-	if req.ClearCache {
-		oc.schedulerService.UpdateConfigCache(req.ConfigID)
+	if req.ClearCache && !oc.refreshCache(c, req.ConfigID, "tenant") {
+		return
 	}
 
 	// 尝试从数据库缓存获取

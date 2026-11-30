@@ -3,13 +3,17 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math/rand"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/adiecho/oci-panel/internal/database"
 	"github.com/adiecho/oci-panel/internal/models"
+	"github.com/adiecho/oci-panel/internal/util"
 	"github.com/google/uuid"
 	"github.com/oracle/oci-go-sdk/v65/core"
 )
@@ -127,12 +131,42 @@ func (s *SchedulerService) updateAllCaches(configs []models.OciUser) {
 			delay := time.Duration(1+rand.Intn(10)) * time.Second
 			time.Sleep(delay)
 
-			s.UpdateConfigCache(config.ID)
+			// 同步执行以保留并发上限（semaphore）；失败记录日志，不静默。
+			if err := s.UpdateConfigCache(config.ID); err != nil {
+				log.Printf("更新配置缓存失败 config=%s: %v", config.ID, err)
+			}
 		}(cfg)
 	}
 
 	wg.Wait()
 	log.Println("All config caches updated")
+}
+
+// CacheRefreshError 汇总一次缓存刷新中各类资源的失败原因。
+// 调用方可据此判断失败是否影响自己请求的资源，而不是让某一类资源失败拖垮全部接口。
+type CacheRefreshError struct {
+	Failures map[string]error
+}
+
+func (e *CacheRefreshError) Error() string {
+	keys := make([]string, 0, len(e.Failures))
+	for k := range e.Failures {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, e.Failures[k].Error())
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (e *CacheRefreshError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Failures))
+	for _, err := range e.Failures {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 func (s *SchedulerService) UpdateConfigCache(configID string) error {
@@ -154,8 +188,12 @@ func (s *SchedulerService) UpdateConfigCache(configID string) error {
 		}
 	}
 
+	failures := map[string]error{}
+
 	instances, err := s.ociService.ListInstances(ctx, &user, compartmentId)
-	if err == nil {
+	if err != nil {
+		failures["instances"] = fmt.Errorf("获取实例列表失败: %w", err)
+	} else {
 		cache.InstanceCount = len(instances)
 		cache.RunningInstances = 0
 		for _, inst := range instances {
@@ -171,21 +209,23 @@ func (s *SchedulerService) UpdateConfigCache(configID string) error {
 	}
 
 	volumes, err := s.ociService.ListBootVolumes(ctx, &user, compartmentId)
-	if err == nil {
-		if data, err := json.Marshal(volumes); err == nil {
-			cache.VolumesData = string(data)
-		}
+	if err != nil {
+		failures["volumes"] = fmt.Errorf("获取引导卷列表失败: %w", err)
+	} else if data, err := json.Marshal(volumes); err == nil {
+		cache.VolumesData = string(data)
 	}
 
 	vcns, err := s.ociService.ListVCNs(ctx, &user, compartmentId)
-	if err == nil {
-		if data, err := json.Marshal(vcns); err == nil {
-			cache.VcnsData = string(data)
-		}
+	if err != nil {
+		failures["vcns"] = fmt.Errorf("获取VCN列表失败: %w", err)
+	} else if data, err := json.Marshal(vcns); err == nil {
+		cache.VcnsData = string(data)
 	}
 
 	tenantInfo, err := s.ociService.GetTenantInfo(ctx, &user)
-	if err == nil {
+	if err != nil {
+		failures["tenant"] = fmt.Errorf("获取租户信息失败: %w", err)
+	} else {
 		if data, err := json.Marshal(tenantInfo); err == nil {
 			cache.TenantData = string(data)
 		}
@@ -204,12 +244,31 @@ func (s *SchedulerService) UpdateConfigCache(configID string) error {
 		}
 	}
 
+	// 无论成败都推进缓存时间：失败配置若每分钟重试会放大 OCI 调用与限流风险，
+	// 错误仍返回给手动刷新调用方，后台调度按既有间隔重试。
 	cache.UpdateTime = time.Now()
 
 	if result.Error != nil {
-		return db.Create(&cache).Error
+		if err := db.Create(&cache).Error; err != nil {
+			return err
+		}
+	} else if err := db.Save(&cache).Error; err != nil {
+		return err
 	}
-	return db.Save(&cache).Error
+
+	if len(failures) > 0 {
+		return &CacheRefreshError{Failures: failures}
+	}
+	return nil
+}
+
+// RefreshCacheAsync 后台重建缓存并记录失败；用于写操作后的异步刷新，避免静默丢错误。
+func (s *SchedulerService) RefreshCacheAsync(configID string) {
+	util.Go("UpdateConfigCache", func() {
+		if err := s.UpdateConfigCache(configID); err != nil {
+			log.Printf("刷新配置缓存失败 config=%s: %v", configID, err)
+		}
+	})
 }
 
 func (s *SchedulerService) IsCacheEnabled() bool {

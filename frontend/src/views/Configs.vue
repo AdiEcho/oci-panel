@@ -254,8 +254,8 @@ const editConfig = async (config: Config) => {
 const deleteConfig = async (id: string) => {
   if (!confirm('确定要删除此配置吗？')) return
   try {
-    await ociApi.removeCfg([id])
-    toast.success('配置已删除')
+    const res = await ociApi.removeCfg([id])
+    toast.success(res.message || '配置已删除')
     await loadConfigs(currentPage.value)
   } catch (error: any) {
     toast.error(error.message || '删除失败')
@@ -265,8 +265,8 @@ const deleteConfig = async (id: string) => {
 const batchDeleteConfigs = async () => {
   if (!confirm(`确定要删除选中的 ${selectedConfigIds.value.length} 个配置吗？`)) return
   try {
-    await ociApi.removeCfg(selectedConfigIds.value)
-    toast.success(`成功删除 ${selectedConfigIds.value.length} 个配置`)
+    const res = await ociApi.removeCfg(selectedConfigIds.value)
+    toast.success(res.message || `成功删除 ${selectedConfigIds.value.length} 个配置`)
     clearSelection()
     await loadConfigs(currentPage.value)
   } catch (error: any) {

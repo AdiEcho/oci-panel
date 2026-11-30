@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/adiecho/oci-panel/internal/models"
-	"github.com/adiecho/oci-panel/internal/util"
 	"github.com/gin-gonic/gin"
 )
 
@@ -50,7 +49,7 @@ func (oc *OciController) UpdatePasswordExpiry(c *gin.Context) {
 	}
 
 	// 更新缓存
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.CfgID) })
+	oc.schedulerService.RefreshCacheAsync(req.CfgID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "密码过期策略已更新"))
 }
@@ -75,7 +74,7 @@ func (oc *OciController) UpdateUserInfo(c *gin.Context) {
 		return
 	}
 
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.OciCfgID) })
+	oc.schedulerService.RefreshCacheAsync(req.OciCfgID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "用户信息更新成功"))
 }
@@ -100,7 +99,7 @@ func (oc *OciController) DeleteUser(c *gin.Context) {
 		return
 	}
 
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.OciCfgID) })
+	oc.schedulerService.RefreshCacheAsync(req.OciCfgID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "用户删除成功"))
 }
@@ -148,7 +147,7 @@ func (oc *OciController) DeleteMfaDevice(c *gin.Context) {
 		return
 	}
 
-	util.Go("UpdateConfigCache", func() { oc.schedulerService.UpdateConfigCache(req.OciCfgID) })
+	oc.schedulerService.RefreshCacheAsync(req.OciCfgID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "MFA设备清除成功"))
 }

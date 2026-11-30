@@ -34,6 +34,10 @@ func (s *OCIService) ListVCNs(ctx context.Context, user *models.OciUser, compart
 
 	vcns := make([]models.VCNInfo, 0, len(vcnItems))
 	for _, vcn := range vcnItems {
+		// 正在终止的 VCN 已不可操作，不再展示，避免删除后仍以缓存形式残留。
+		if vcn.LifecycleState == core.VcnLifecycleStateTerminating || vcn.LifecycleState == core.VcnLifecycleStateTerminated {
+			continue
+		}
 		vcnInfo := models.VCNInfo{
 			ID:          *vcn.Id,
 			DisplayName: *vcn.DisplayName,

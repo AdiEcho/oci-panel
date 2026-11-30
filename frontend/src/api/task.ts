@@ -50,7 +50,7 @@ export const taskApi = {
   start: (taskId: string) => post('/task/start', { taskId }),
   stop: (taskId: string) => post('/task/stop', { taskId }),
   delete: (taskId: string) => post('/task/delete', { taskId }),
-  batchDelete: (taskIds: string[]) => post('/task/batchDelete', { taskIds }),
+  batchDelete: (taskIds: string[]) => post<{ failed: number }>('/task/batchDelete', { taskIds }),
   logs: (req: { taskId: string; page: number; pageSize: number }) => post<PageResult<TaskLog>>('/task/logs', req),
   clearLogs: (taskId: string) => post('/task/clearLogs', { taskId })
 }

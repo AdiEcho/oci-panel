@@ -258,9 +258,16 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 	// 获取VCN
 	vcnResp, err := vnClient.GetVcn(ctx, core.GetVcnRequest{VcnId: &vcnId})
 	if err != nil {
+		// 已不存在视为删除成功，保持幂等
+		if isNotFoundError(err) {
+			return nil
+		}
 		return fmt.Errorf("failed to get VCN: %w", err)
 	}
 	vcn := vcnResp.Vcn
+	if vcn.LifecycleState == core.VcnLifecycleStateTerminating || vcn.LifecycleState == core.VcnLifecycleStateTerminated {
+		return nil
+	}
 
 	// 1. 清空路由表规则
 	if vcn.DefaultRouteTableId != nil {
@@ -270,26 +277,23 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 				RouteRules: []core.RouteRule{},
 			},
 		})
-		if err != nil {
+		if err != nil && !isNotFoundError(err) {
 			return fmt.Errorf("failed to clear route table: %w", err)
 		}
 	}
 
-	// 2. 删除所有子网
+	// 2. 删除所有子网（删除是异步的，最后统一重试等 VCN 删除受理）
 	subnetsResp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
 	})
-	if err == nil {
-		for _, subnet := range subnetsResp.Items {
-			_, err = vnClient.DeleteSubnet(ctx, core.DeleteSubnetRequest{
-				SubnetId: subnet.Id,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to delete subnet %s: %w", *subnet.DisplayName, err)
-			}
-			// 等待子网删除完成
-			time.Sleep(2 * time.Second)
+	if err != nil {
+		return fmt.Errorf("获取子网列表失败: %w", err)
+	}
+	for _, subnet := range subnetsResp.Items {
+		subnetID := subnet.Id
+		if _, err := vnClient.DeleteSubnet(ctx, core.DeleteSubnetRequest{SubnetId: subnetID}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("删除子网 %s 失败: %w", derefString(subnet.DisplayName), err)
 		}
 	}
 
@@ -298,14 +302,12 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
 	})
-	if err == nil {
-		for _, igw := range igwsResp.Items {
-			_, err = vnClient.DeleteInternetGateway(ctx, core.DeleteInternetGatewayRequest{
-				IgId: igw.Id,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to delete internet gateway: %w", err)
-			}
+	if err != nil {
+		return fmt.Errorf("获取Internet网关列表失败: %w", err)
+	}
+	for _, igw := range igwsResp.Items {
+		if _, err := vnClient.DeleteInternetGateway(ctx, core.DeleteInternetGatewayRequest{IgId: igw.Id}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("删除Internet网关失败: %w", err)
 		}
 	}
 
@@ -314,14 +316,12 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
 	})
-	if err == nil {
-		for _, natGw := range natGwsResp.Items {
-			_, err = vnClient.DeleteNatGateway(ctx, core.DeleteNatGatewayRequest{
-				NatGatewayId: natGw.Id,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to delete NAT gateway: %w", err)
-			}
+	if err != nil {
+		return fmt.Errorf("获取NAT网关列表失败: %w", err)
+	}
+	for _, natGw := range natGwsResp.Items {
+		if _, err := vnClient.DeleteNatGateway(ctx, core.DeleteNatGatewayRequest{NatGatewayId: natGw.Id}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("删除NAT网关失败: %w", err)
 		}
 	}
 
@@ -330,14 +330,12 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
 	})
-	if err == nil {
-		for _, sgw := range sgwsResp.Items {
-			_, err = vnClient.DeleteServiceGateway(ctx, core.DeleteServiceGatewayRequest{
-				ServiceGatewayId: sgw.Id,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to delete service gateway: %w", err)
-			}
+	if err != nil {
+		return fmt.Errorf("获取服务网关列表失败: %w", err)
+	}
+	for _, sgw := range sgwsResp.Items {
+		if _, err := vnClient.DeleteServiceGateway(ctx, core.DeleteServiceGatewayRequest{ServiceGatewayId: sgw.Id}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("删除服务网关失败: %w", err)
 		}
 	}
 
@@ -346,31 +344,59 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
 	})
-	if err == nil {
-		for _, nsg := range nsgsResp.Items {
-			// 先清空安全规则
-			_, _ = vnClient.UpdateNetworkSecurityGroupSecurityRules(ctx, core.UpdateNetworkSecurityGroupSecurityRulesRequest{
-				NetworkSecurityGroupId: nsg.Id,
-				UpdateNetworkSecurityGroupSecurityRulesDetails: core.UpdateNetworkSecurityGroupSecurityRulesDetails{
-					SecurityRules: []core.UpdateSecurityRuleDetails{},
-				},
-			})
-			_, err = vnClient.DeleteNetworkSecurityGroup(ctx, core.DeleteNetworkSecurityGroupRequest{
-				NetworkSecurityGroupId: nsg.Id,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to delete network security group: %w", err)
-			}
+	if err != nil {
+		return fmt.Errorf("获取网络安全组列表失败: %w", err)
+	}
+	for _, nsg := range nsgsResp.Items {
+		nsgID := nsg.Id
+		// 先清空安全规则
+		if _, err := vnClient.UpdateNetworkSecurityGroupSecurityRules(ctx, core.UpdateNetworkSecurityGroupSecurityRulesRequest{
+			NetworkSecurityGroupId: nsgID,
+			UpdateNetworkSecurityGroupSecurityRulesDetails: core.UpdateNetworkSecurityGroupSecurityRulesDetails{
+				SecurityRules: []core.UpdateSecurityRuleDetails{},
+			},
+		}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("清空网络安全组规则失败: %w", err)
+		}
+		if _, err := vnClient.DeleteNetworkSecurityGroup(ctx, core.DeleteNetworkSecurityGroupRequest{NetworkSecurityGroupId: nsgID}); err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("删除网络安全组失败: %w", err)
 		}
 	}
 
-	// 7. 删除VCN
-	_, err = vnClient.DeleteVcn(ctx, core.DeleteVcnRequest{
-		VcnId: &vcnId,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to delete VCN: %w", err)
+	// 7. 删除VCN。子网/网关/NSG 的删除是异步的，依赖未终止时 OCI 返回 409，
+	// 轮询重试直到删除请求被受理，避免刷新后仍显示 AVAILABLE。
+	var lastErr error
+	accepted := false
+	for attempt := 0; attempt < 30; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := vnClient.DeleteVcn(ctx, core.DeleteVcnRequest{VcnId: &vcnId}); err != nil {
+			if isNotFoundError(err) {
+				return nil
+			}
+			if !isConflictError(err) {
+				return fmt.Errorf("删除VCN失败: %w", err)
+			}
+			lastErr = err
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		accepted = true
+		break
 	}
+	if !accepted {
+		return fmt.Errorf("VCN 仍被关联资源占用，删除未完成: %w", lastErr)
+	}
+
+	// 删除已受理，短暂等待离开 AVAILABLE，保证调用方随后刷新不会读到旧状态。
+	waitForDeleted(ctx, 10, time.Second,
+		func() (core.GetVcnResponse, error) {
+			return vnClient.GetVcn(ctx, core.GetVcnRequest{VcnId: &vcnId})
+		},
+		func(r core.GetVcnResponse) bool {
+			return r.LifecycleState == core.VcnLifecycleStateTerminating || r.LifecycleState == core.VcnLifecycleStateTerminated
+		})
 
 	return nil
 }

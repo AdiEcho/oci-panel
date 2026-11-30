@@ -22,7 +22,8 @@ export function configureApiAuth(handlers: ApiAuth) {
 // 会话 JWT 由服务端写入 HttpOnly Cookie，前端不再持有也不发送 Authorization 头。
 const api = axios.create({
   baseURL: '/api',
-  timeout: 30000,
+  // VCN 等删除/创建需要等待 OCI 异步资源终止，30 秒会提前中断请求。
+  timeout: 120000,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json'
@@ -57,13 +58,14 @@ api.interceptors.response.use(
         return Promise.reject(new Error('登录已过期，请重新登录'))
       }
 
-      const msg = data.message || error.message || '请求失败'
+      const body = data as { message?: unknown } | undefined
+      const msg = (typeof body?.message === 'string' && body.message) || error.message || '请求失败'
       toast.error(msg)
       return Promise.reject(new Error(msg))
     }
 
-    if (error.code === 'ECONNABORTED') {
-      toast.error('请求超时，请稍后重试')
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+      toast.error('请求超时，操作可能仍在后台执行，请刷新确认')
     } else if (!error.response) {
       toast.error('网络连接失败，请检查网络')
     }

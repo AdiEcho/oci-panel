@@ -19,7 +19,7 @@ func (s *OCIService) ListInstances(ctx context.Context, user *models.OciUser, co
 	}
 
 	// 全量分页：此前只取首页、忽略 OpcNextPage，实例较多时结果被截断。
-	return paginate(func(page *string) ([]core.Instance, *string, error) {
+	items, err := paginate(func(page *string) ([]core.Instance, *string, error) {
 		resp, err := client.ListInstances(ctx, core.ListInstancesRequest{
 			CompartmentId: &compartmentId,
 			Page:          page,
@@ -29,6 +29,19 @@ func (s *OCIService) ListInstances(ctx context.Context, user *models.OciUser, co
 		}
 		return resp.Items, resp.OpcNextPage, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	// 正在终止/已终止的实例不再展示，避免删除成功后刷新仍看到旧实例。
+	instances := make([]core.Instance, 0, len(items))
+	for _, inst := range items {
+		if inst.LifecycleState == core.InstanceLifecycleStateTerminating || inst.LifecycleState == core.InstanceLifecycleStateTerminated {
+			continue
+		}
+		instances = append(instances, inst)
+	}
+	return instances, nil
 }
 
 func (s *OCIService) GetInstance(ctx context.Context, user *models.OciUser, instanceId string) (*core.Instance, error) {
@@ -764,8 +777,24 @@ func (s *OCIService) UpdateBootVolume(ctx context.Context, user *models.OciUser,
 		},
 	}
 
-	_, err = client.UpdateBootVolume(ctx, req)
-	return err
+	resp, err := client.UpdateBootVolume(ctx, req)
+	if err != nil {
+		return err
+	}
+	if resp.Id == nil {
+		return nil
+	}
+
+	// 调整是异步的：等待卷回到 AVAILABLE 且新容量生效，避免调用方刷新后仍读到旧容量。
+	waitForState(ctx, 20, time.Second,
+		func() (core.GetBootVolumeResponse, error) {
+			return client.GetBootVolume(ctx, core.GetBootVolumeRequest{BootVolumeId: resp.Id})
+		},
+		func(r core.GetBootVolumeResponse) bool {
+			return r.LifecycleState == core.BootVolumeLifecycleStateAvailable &&
+				r.SizeInGBs != nil && *r.SizeInGBs == sizeInGBs
+		})
+	return nil
 }
 
 func (s *OCIService) CreateConsoleConnection(ctx context.Context, user *models.OciUser, instanceId string, publicKey string) (string, error) {

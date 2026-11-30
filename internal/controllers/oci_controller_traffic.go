@@ -62,26 +62,30 @@ func (oc *OciController) GetTrafficCondition(c *gin.Context) {
 
 	// 获取租户区域
 	tenantInfo, err := oc.ociService.GetTenantInfo(ctx, &user)
-	if err == nil {
-		for _, region := range tenantInfo.Regions {
-			condition.Regions = append(condition.Regions, models.ValueLabel{
-				Value: region,
-				Label: region,
-			})
-		}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
+		return
+	}
+	for _, region := range tenantInfo.Regions {
+		condition.Regions = append(condition.Regions, models.ValueLabel{
+			Value: region,
+			Label: region,
+		})
 	}
 
 	// 获取当前区域的实例
 	compartmentId := user.OciTenantID
 	instances, err := oc.ociService.ListInstances(ctx, &user, compartmentId)
-	if err == nil {
-		for _, inst := range instances {
-			if inst.Id != nil && inst.DisplayName != nil {
-				condition.Instances = append(condition.Instances, models.ValueLabel{
-					Value: *inst.Id,
-					Label: *inst.DisplayName,
-				})
-			}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
+		return
+	}
+	for _, inst := range instances {
+		if inst.Id != nil && inst.DisplayName != nil {
+			condition.Instances = append(condition.Instances, models.ValueLabel{
+				Value: *inst.Id,
+				Label: *inst.DisplayName,
+			})
 		}
 	}
 

@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -129,6 +130,42 @@ func waitForState[T any](ctx context.Context, maxAttempts int, interval time.Dur
 		}
 	}
 	return last, false
+}
+
+// waitForDeleted 轮询直到资源不存在或进入终态；404 视为删除完成。
+func waitForDeleted[T any](ctx context.Context, maxAttempts int, interval time.Duration, getState func() (T, error), isTerminated func(T) bool) bool {
+	for i := 0; i < maxAttempts; i++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		v, err := getState()
+		if err == nil {
+			if isTerminated(v) {
+				return true
+			}
+		} else if isNotFoundError(err) {
+			return true
+		}
+		if i+1 < maxAttempts {
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
+		}
+	}
+	return false
+}
+
+// isConflictError 判断 OCI 错误是否为资源冲突（409，通常表示仍被占用）。
+func isConflictError(err error) bool {
+	var svcErr common.ServiceError
+	if !errors.As(err, &svcErr) {
+		return false
+	}
+	return svcErr.GetHTTPStatusCode() == http.StatusConflict
 }
 
 func (s *OCIService) GetConfigProvider(user *models.OciUser) (common.ConfigurationProvider, error) {

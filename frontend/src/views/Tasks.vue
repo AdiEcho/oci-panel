@@ -120,8 +120,12 @@ const deleteTask = async (taskId: string) => {
 const batchDeleteTasks = async () => {
   if (!confirm(`确定要删除选中的 ${selectedTaskIds.value.length} 个任务吗？`)) return
   try {
-    await taskApi.batchDelete(selectedTaskIds.value)
-    toast.success(`成功删除 ${selectedTaskIds.value.length} 个任务`)
+    const res = await taskApi.batchDelete(selectedTaskIds.value)
+    if (res.data.failed > 0) {
+      toast.error(`删除完成，${res.data.failed} 个任务删除失败`)
+    } else {
+      toast.success(`成功删除 ${selectedTaskIds.value.length} 个任务`)
+    }
     clearSelection()
     await loadTasks(currentPage.value)
   } catch (error: any) {

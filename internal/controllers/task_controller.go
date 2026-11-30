@@ -260,6 +260,10 @@ type BatchDeleteTaskRequest struct {
 	TaskIDs []string `json:"taskIds" binding:"required"`
 }
 
+type BatchDeleteTaskResponse struct {
+	Failed int `json:"failed"`
+}
+
 func (tc *TaskController) BatchDeleteTask(c *gin.Context) {
 	var req BatchDeleteTaskRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -275,11 +279,11 @@ func (tc *TaskController) BatchDeleteTask(c *gin.Context) {
 	}
 
 	if failedCount > 0 {
-		c.JSON(http.StatusOK, models.SuccessResponse(nil, fmt.Sprintf("删除完成，%d个失败", failedCount)))
+		c.JSON(http.StatusOK, models.SuccessResponse(BatchDeleteTaskResponse{Failed: failedCount}, fmt.Sprintf("删除完成，%d个失败", failedCount)))
 		return
 	}
 
-	c.JSON(http.StatusOK, models.SuccessResponse(nil, "批量删除成功"))
+	c.JSON(http.StatusOK, models.SuccessResponse(BatchDeleteTaskResponse{Failed: 0}, "批量删除成功"))
 }
 
 type TaskLogsRequest struct {
