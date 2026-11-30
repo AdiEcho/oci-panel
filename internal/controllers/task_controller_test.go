@@ -17,7 +17,7 @@ import (
 
 type successfulInstanceCreator struct{}
 
-func (successfulInstanceCreator) CreateInstance(context.Context, *models.OciUser, string, string, string, string, float64, float64, int, int64, string, string) error {
+func (successfulInstanceCreator) CreateInstance(context.Context, *models.OciUser, string, string, string, string, float64, float64, int, int64, string, string, bool) error {
 	return nil
 }
 
@@ -57,5 +57,8 @@ func TestCreateOneOffTaskReturnsPersistedResult(t *testing.T) {
 	}
 	if response.Code != http.StatusOK || body.Code != 200 || body.Data.Status != "completed" || body.Data.SuccessCount != 1 || body.Data.ExecuteCount != 1 {
 		t.Fatalf("response contains a stale task snapshot: %s", response.Body.String())
+	}
+	if !body.Data.EnableIpv6 {
+		t.Fatalf("enableIpv6 should default to true when omitted: %s", response.Body.String())
 	}
 }

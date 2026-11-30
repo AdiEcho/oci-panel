@@ -120,6 +120,8 @@ type LaunchInstanceParams struct {
 	SshPublicKey       string
 	BootVolumeSizeGBs  int64
 	BootVolumeVpuPerGB int64
+	AssignIpv6Ip       bool
+	Ipv6SubnetCidr     string
 }
 
 func (s *OCIService) LaunchInstance(ctx context.Context, user *models.OciUser, params LaunchInstanceParams) (*core.Instance, error) {
@@ -145,14 +147,22 @@ func (s *OCIService) LaunchInstance(ctx context.Context, user *models.OciUser, p
 			DisplayName:        &params.DisplayName,
 			SourceDetails:      &sourceDetails,
 			Shape:              &params.Shape,
-			CreateVnicDetails: &core.CreateVnicDetails{
-				SubnetId: &params.SubnetId,
-			},
 			Metadata: map[string]string{
 				"ssh_authorized_keys": params.SshPublicKey,
 			},
 		},
 	}
+	vnicDetails := &core.CreateVnicDetails{SubnetId: &params.SubnetId}
+	if params.AssignIpv6Ip {
+		assignIpv6 := true
+		vnicDetails.AssignIpv6Ip = &assignIpv6
+		if params.Ipv6SubnetCidr != "" {
+			vnicDetails.Ipv6AddressIpv6SubnetCidrPairDetails = []core.Ipv6AddressIpv6SubnetCidrPairDetails{
+				{Ipv6SubnetCidr: &params.Ipv6SubnetCidr},
+			}
+		}
+	}
+	req.LaunchInstanceDetails.CreateVnicDetails = vnicDetails
 	// 固定规格不接受自定义 CPU/内存；仅在 Flex 规格下下发 ShapeConfig。
 	if params.Ocpus > 0 && params.MemoryInGBs > 0 {
 		req.LaunchInstanceDetails.ShapeConfig = &core.LaunchInstanceShapeConfigDetails{
@@ -170,7 +180,7 @@ func (s *OCIService) LaunchInstance(ctx context.Context, user *models.OciUser, p
 }
 
 // CreateInstance creates an instance with auto VCN/subnet setup. Uses region-specific clients for thread safety.
-func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, region, shape, architecture, operationSystem string, ocpus, memory float64, disk int, vpusPerGB int64, sshPublicKey string, imageIdParam string) error {
+func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, region, shape, architecture, operationSystem string, ocpus, memory float64, disk int, vpusPerGB int64, sshPublicKey string, imageIdParam string, enableIpv6 bool) error {
 	compartmentId := user.OciTenantID
 
 	identityClient, err := s.GetIdentityClientForRegion(user, region)
@@ -205,6 +215,9 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 
 	var subnetId string
 	var targetVcn *core.Vcn
+	var selectedVcn *core.Vcn
+	var selectedSubnet *core.Subnet
+	ipv6SubnetCidr := ""
 	for i := range vcnResp.Items {
 		vcn := &vcnResp.Items[i]
 		subnetResp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
@@ -215,9 +228,12 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		if err != nil {
 			continue
 		}
-		for _, subnet := range subnetResp.Items {
+		for j := range subnetResp.Items {
+			subnet := &subnetResp.Items[j]
 			if subnet.ProhibitPublicIpOnVnic != nil && !*subnet.ProhibitPublicIpOnVnic {
 				subnetId = *subnet.Id
+				selectedVcn = vcn
+				selectedSubnet = subnet
 				break
 			}
 		}
@@ -234,13 +250,12 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 
 		if targetVcn == nil {
 			vcnName := "oci-panel-vcn"
-			isIpv6Enabled := true
 			createVcnResp, err := vnClient.CreateVcn(ctx, core.CreateVcnRequest{
 				CreateVcnDetails: core.CreateVcnDetails{
 					CompartmentId: &compartmentId,
 					DisplayName:   &vcnName,
 					CidrBlock:     &cidrBlock,
-					IsIpv6Enabled: &isIpv6Enabled,
+					IsIpv6Enabled: &enableIpv6,
 				},
 			})
 			if err != nil {
@@ -261,42 +276,39 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 			}
 		}
 
-		igwResp, err := vnClient.ListInternetGateways(ctx, core.ListInternetGatewaysRequest{
-			CompartmentId: &compartmentId,
-			VcnId:         targetVcn.Id,
-		})
-		if err != nil {
-			return fmt.Errorf("获取Internet网关列表失败: %w", err)
-		}
-
-		var internetGatewayId *string
-		if len(igwResp.Items) == 0 {
-			igwName := "oci-panel-gateway"
-			isEnabled := true
-			createIgwResp, err := vnClient.CreateInternetGateway(ctx, core.CreateInternetGatewayRequest{
-				CreateInternetGatewayDetails: core.CreateInternetGatewayDetails{
+		if enableIpv6 {
+			targetVcn, err = s.EnsureVcnIpv6(ctx, vnClient, targetVcn)
+			if err != nil {
+				return fmt.Errorf("配置VCN IPv6失败: %w", err)
+			}
+			usedPrefixes := []string{}
+			existingSubnets, listErr := paginate(func(page *string) ([]core.Subnet, *string, error) {
+				resp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
 					CompartmentId: &compartmentId,
 					VcnId:         targetVcn.Id,
-					DisplayName:   &igwName,
-					IsEnabled:     &isEnabled,
-				},
-			})
-			if err != nil {
-				return fmt.Errorf("创建Internet网关失败: %w", err)
-			}
-			_, ok := waitForState(ctx, 30, time.Second,
-				func() (core.GetInternetGatewayResponse, error) {
-					return vnClient.GetInternetGateway(ctx, core.GetInternetGatewayRequest{IgId: createIgwResp.Id})
-				},
-				func(r core.GetInternetGatewayResponse) bool {
-					return r.LifecycleState == core.InternetGatewayLifecycleStateAvailable
+					Page:          page,
 				})
-			if !ok {
-				return fmt.Errorf("等待Internet网关创建超时")
+				if err != nil {
+					return nil, nil, err
+				}
+				return resp.Items, resp.OpcNextPage, nil
+			})
+			if listErr == nil {
+				for i := range existingSubnets {
+					if prefix := subnetIpv6Prefix(&existingSubnets[i]); prefix != "" {
+						usedPrefixes = append(usedPrefixes, prefix)
+					}
+				}
 			}
-			internetGatewayId = createIgwResp.Id
-		} else {
-			internetGatewayId = igwResp.Items[0].Id
+			ipv6SubnetCidr, err = FreeSubnetIpv6Cidr(targetVcn.Ipv6CidrBlocks, usedPrefixes)
+			if err != nil {
+				return fmt.Errorf("分配子网IPv6前缀失败: %w", err)
+			}
+		}
+
+		internetGatewayId, err := s.ensureInternetGateway(ctx, vnClient, compartmentId, targetVcn)
+		if err != nil {
+			return err
 		}
 
 		if targetVcn.DefaultRouteTableId != nil {
@@ -329,18 +341,27 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 				}
 			}
 		}
+		if enableIpv6 {
+			if err := s.ensureIpv6Route(ctx, vnClient, targetVcn, internetGatewayId); err != nil {
+				return err
+			}
+		}
 
 		subnetName := "oci-panel-subnet"
 		prohibitPublicIp := false
+		subnetDetails := core.CreateSubnetDetails{
+			CompartmentId:          &compartmentId,
+			VcnId:                  targetVcn.Id,
+			DisplayName:            &subnetName,
+			CidrBlock:              &cidrBlock,
+			RouteTableId:           targetVcn.DefaultRouteTableId,
+			ProhibitPublicIpOnVnic: &prohibitPublicIp,
+		}
+		if ipv6SubnetCidr != "" {
+			subnetDetails.Ipv6CidrBlock = &ipv6SubnetCidr
+		}
 		createSubnetResp, err := vnClient.CreateSubnet(ctx, core.CreateSubnetRequest{
-			CreateSubnetDetails: core.CreateSubnetDetails{
-				CompartmentId:          &compartmentId,
-				VcnId:                  targetVcn.Id,
-				DisplayName:            &subnetName,
-				CidrBlock:              &cidrBlock,
-				RouteTableId:           targetVcn.DefaultRouteTableId,
-				ProhibitPublicIpOnVnic: &prohibitPublicIp,
-			},
+			CreateSubnetDetails: subnetDetails,
 		})
 		if err != nil {
 			return fmt.Errorf("创建子网失败: %w", err)
@@ -353,7 +374,16 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		if !ok {
 			return fmt.Errorf("等待子网创建超时")
 		}
+		if err := s.ensureOpenSecurityList(ctx, vnClient, targetVcn, enableIpv6); err != nil {
+			return err
+		}
 		subnetId = *createSubnetResp.Id
+	} else if enableIpv6 && selectedVcn != nil && selectedSubnet != nil {
+		// 复用已有子网时补齐 IPv6 链路，否则实例拿不到可用的 IPv6 地址
+		ipv6SubnetCidr, err = s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, selectedVcn, selectedSubnet)
+		if err != nil {
+			return fmt.Errorf("配置IPv6失败: %w", err)
+		}
 	}
 
 	resolvedShape := shape
@@ -421,6 +451,8 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		SshPublicKey:       sshPublicKey,
 		BootVolumeSizeGBs:  int64(disk),
 		BootVolumeVpuPerGB: vpusPerGB,
+		AssignIpv6Ip:       enableIpv6,
+		Ipv6SubnetCidr:     ipv6SubnetCidr,
 	}
 
 	_, err = s.LaunchInstance(ctx, user, params)

@@ -83,7 +83,8 @@ const instanceForm = ref({
   imageId: '',
   sshKeyId: '',
   interval: 60,
-  isTaskMode: true
+  isTaskMode: true,
+  enableIpv6: true
 })
 const sshKeys = ref<KeyItem[]>([])
 const presets = ref<Preset[]>([])
@@ -342,7 +343,8 @@ const submitBatchInstanceTask = async () => {
           shape: instanceForm.value.shape || undefined,
           operationSystem: instanceForm.value.operationSystem,
           sshKeyId: instanceForm.value.sshKeyId,
-          interval: instanceForm.value.interval || 60
+          interval: instanceForm.value.interval || 60,
+          enableIpv6: instanceForm.value.enableIpv6
         })
       })
     )
@@ -719,6 +721,11 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
             <option value="">请选择SSH公钥</option>
             <option v-for="key in sshKeys" :key="key.id" :value="key.id">{{ key.name }}</option>
           </select>
+        </div>
+        <div class="flex items-center gap-2 py-1">
+          <Checkbox v-model="instanceForm.enableIpv6" />
+          <span class="text-sm font-medium">启用 IPv6</span>
+          <span class="text-xs text-muted-foreground">（自动分配公网 IPv6）</span>
         </div>
         <div>
           <label class="block text-sm font-medium mb-2">执行间隔（秒）</label>

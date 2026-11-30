@@ -47,6 +47,9 @@ defineEmits<{
           <div>
             <h4 class="font-semibold text-lg">{{ vcn.displayName }}</h4>
             <p class="text-sm text-muted-foreground font-mono">CIDR: {{ vcn.cidrBlock }}</p>
+            <p v-if="vcn.ipv6CidrBlock" class="text-sm text-muted-foreground font-mono">
+              IPv6: {{ vcn.ipv6CidrBlock }}
+            </p>
           </div>
         </div>
         <div class="flex items-center gap-2">
@@ -69,6 +72,9 @@ defineEmits<{
               </Badge>
             </div>
             <p class="text-sm text-muted-foreground font-mono">{{ subnet.cidrBlock }}</p>
+            <p v-if="subnet.ipv6CidrBlock" class="text-xs text-muted-foreground font-mono mt-1">
+              IPv6: {{ subnet.ipv6CidrBlock }}
+            </p>
           </div>
         </div>
       </div>

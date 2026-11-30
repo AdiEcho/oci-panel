@@ -39,10 +39,11 @@ func (s *OCIService) ListVCNs(ctx context.Context, user *models.OciUser, compart
 			continue
 		}
 		vcnInfo := models.VCNInfo{
-			ID:          *vcn.Id,
-			DisplayName: *vcn.DisplayName,
-			State:       string(vcn.LifecycleState),
-			Subnets:     []models.SubnetInfo{},
+			ID:            *vcn.Id,
+			DisplayName:   *vcn.DisplayName,
+			State:         string(vcn.LifecycleState),
+			IPv6CIDRBlock: vcnIpv6Cidr(&vcn),
+			Subnets:       []models.SubnetInfo{},
 		}
 		// 使用 CidrBlocks 替代已弃用的 CidrBlock
 		if len(vcn.CidrBlocks) > 0 {
@@ -83,6 +84,7 @@ func (s *OCIService) ListVCNs(ctx context.Context, user *models.OciUser, compart
 			if subnet.ProhibitPublicIpOnVnic != nil {
 				subnetInfo.IsPublic = !*subnet.ProhibitPublicIpOnVnic
 			}
+			subnetInfo.IPv6CIDRBlock = subnetIpv6Prefix(&subnet)
 			vcnInfo.Subnets = append(vcnInfo.Subnets, subnetInfo)
 		}
 
@@ -146,63 +148,61 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 	}
 	vcn := vcnResp.Vcn
 
-	// 2. Internet 网关：新建 VCN 无网关，缺失即创建，已有则复用
-	igwResp, err := vnClient.ListInternetGateways(ctx, core.ListInternetGatewaysRequest{
-		CompartmentId: &compartmentId,
-		VcnId:         vcn.Id,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("获取Internet网关列表失败: %w", err)
-	}
-
-	var internetGatewayId *string
-	if len(igwResp.Items) == 0 {
-		igwName := displayName + "-igw"
-		isEnabled := true
-		createIgwResp, err := vnClient.CreateInternetGateway(ctx, core.CreateInternetGatewayRequest{
-			CreateInternetGatewayDetails: core.CreateInternetGatewayDetails{
-				CompartmentId: &compartmentId,
-				VcnId:         vcn.Id,
-				DisplayName:   &igwName,
-				IsEnabled:     &isEnabled,
-			},
-		})
+	// 2. IPv6：新建 VCN 已带 /56，这里确认并预先划出子网 /64
+	ipv6SubnetCidr := ""
+	if isIpv6Enabled {
+		vcnWithIpv6, err := s.EnsureVcnIpv6(ctx, vnClient, &vcn)
 		if err != nil {
-			return nil, fmt.Errorf("创建Internet网关失败: %w", err)
+			return nil, err
 		}
-		_, ok := waitForState(ctx, 30, time.Second,
-			func() (core.GetInternetGatewayResponse, error) {
-				return vnClient.GetInternetGateway(ctx, core.GetInternetGatewayRequest{IgId: createIgwResp.Id})
-			},
-			func(r core.GetInternetGatewayResponse) bool {
-				return r.LifecycleState == core.InternetGatewayLifecycleStateAvailable
-			})
-		if !ok {
-			return nil, fmt.Errorf("等待Internet网关创建超时")
+		vcn = *vcnWithIpv6
+		ipv6SubnetCidr, err = FreeSubnetIpv6Cidr(vcn.Ipv6CidrBlocks, nil)
+		if err != nil {
+			return nil, err
 		}
-		internetGatewayId = createIgwResp.Id
-	} else {
-		internetGatewayId = igwResp.Items[0].Id
 	}
 
-	// 3. 默认路由表补 0.0.0.0/0 指向 Internet 网关
+	// 2. Internet 网关：新建 VCN 无网关，缺失即创建，已有则复用
+	internetGatewayId, err := s.ensureInternetGateway(ctx, vnClient, compartmentId, &vcn)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. 默认路由表补 0.0.0.0/0（以及 IPv6 开启时的 ::/0）指向 Internet 网关
 	if vcn.DefaultRouteTableId != nil {
 		getRtResp, err := vnClient.GetRouteTable(ctx, core.GetRouteTableRequest{RtId: vcn.DefaultRouteTableId})
 		if err == nil {
-			hasDefaultRoute := false
+			hasIpv4Route, hasIpv6Route := false, false
 			for _, rule := range getRtResp.RouteRules {
-				if rule.Destination != nil && *rule.Destination == "0.0.0.0/0" {
-					hasDefaultRoute = true
-					break
+				if rule.Destination == nil {
+					continue
+				}
+				switch *rule.Destination {
+				case "0.0.0.0/0":
+					hasIpv4Route = true
+				case "::/0":
+					hasIpv6Route = true
 				}
 			}
-			if !hasDefaultRoute {
-				destination := "0.0.0.0/0"
-				updatedRules := append(getRtResp.RouteRules, core.RouteRule{
-					Destination:     &destination,
-					DestinationType: core.RouteRuleDestinationTypeCidrBlock,
-					NetworkEntityId: internetGatewayId,
-				})
+			needsIpv6Route := isIpv6Enabled && !hasIpv6Route
+			if !hasIpv4Route || needsIpv6Route {
+				updatedRules := append([]core.RouteRule{}, getRtResp.RouteRules...)
+				if !hasIpv4Route {
+					destination := "0.0.0.0/0"
+					updatedRules = append(updatedRules, core.RouteRule{
+						Destination:     &destination,
+						DestinationType: core.RouteRuleDestinationTypeCidrBlock,
+						NetworkEntityId: internetGatewayId,
+					})
+				}
+				if needsIpv6Route {
+					destination := "::/0"
+					updatedRules = append(updatedRules, core.RouteRule{
+						Destination:     &destination,
+						DestinationType: core.RouteRuleDestinationTypeCidrBlock,
+						NetworkEntityId: internetGatewayId,
+					})
+				}
 				_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
 					RtId: vcn.DefaultRouteTableId,
 					UpdateRouteTableDetails: core.UpdateRouteTableDetails{
@@ -216,18 +216,22 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 		}
 	}
 
-	// 4. 公有子网（允许公网 IP）
+	// 4. 公有子网（允许公网 IP，IPv6 开启时同时携带 /64 前缀）
 	subnetName := displayName + "-subnet"
 	prohibitPublicIp := false
+	subnetDetails := core.CreateSubnetDetails{
+		CompartmentId:          &compartmentId,
+		VcnId:                  vcn.Id,
+		DisplayName:            &subnetName,
+		CidrBlock:              &cidrBlock,
+		RouteTableId:           vcn.DefaultRouteTableId,
+		ProhibitPublicIpOnVnic: &prohibitPublicIp,
+	}
+	if ipv6SubnetCidr != "" {
+		subnetDetails.Ipv6CidrBlock = &ipv6SubnetCidr
+	}
 	createSubnetResp, err := vnClient.CreateSubnet(ctx, core.CreateSubnetRequest{
-		CreateSubnetDetails: core.CreateSubnetDetails{
-			CompartmentId:          &compartmentId,
-			VcnId:                  vcn.Id,
-			DisplayName:            &subnetName,
-			CidrBlock:              &cidrBlock,
-			RouteTableId:           vcn.DefaultRouteTableId,
-			ProhibitPublicIpOnVnic: &prohibitPublicIp,
-		},
+		CreateSubnetDetails: subnetDetails,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("创建子网失败: %w", err)
@@ -241,32 +245,25 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 		return nil, fmt.Errorf("等待子网创建超时")
 	}
 
-	// 5. 默认安全列表入站放行所有协议（含全部端口），IPv6 开启时同时放行 ::/0
-	if vcn.DefaultSecurityListId != nil {
-		_, err = vnClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
-			SecurityListId: vcn.DefaultSecurityListId,
-			UpdateSecurityListDetails: core.UpdateSecurityListDetails{
-				IngressSecurityRules: openIngressRules(isIpv6Enabled),
-				EgressSecurityRules:  openEgressRules(isIpv6Enabled),
-			},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("放行安全列表失败: %w", err)
-		}
+	// 5. 默认安全列表：入站放行所有协议（含全部端口），IPv6 开启时同时放行 ::/0，保留已有规则
+	if err := s.ensureOpenSecurityList(ctx, vnClient, &vcn, isIpv6Enabled); err != nil {
+		return nil, err
 	}
 
 	info := &models.VCNInfo{
-		ID:          *vcn.Id,
-		DisplayName: displayName,
-		CIDRBlock:   cidrBlock,
-		State:       string(vcn.LifecycleState),
+		ID:            *vcn.Id,
+		DisplayName:   displayName,
+		CIDRBlock:     cidrBlock,
+		IPv6CIDRBlock: vcnIpv6Cidr(&vcn),
+		State:         string(vcn.LifecycleState),
 		Subnets: []models.SubnetInfo{
 			{
-				ID:          *subnetResp.Subnet.Id,
-				DisplayName: subnetName,
-				CIDRBlock:   cidrBlock,
-				State:       string(subnetResp.Subnet.LifecycleState),
-				IsPublic:    true,
+				ID:            *subnetResp.Subnet.Id,
+				DisplayName:   subnetName,
+				CIDRBlock:     cidrBlock,
+				IPv6CIDRBlock: ipv6SubnetCidr,
+				State:         string(subnetResp.Subnet.LifecycleState),
+				IsPublic:      true,
 			},
 		},
 	}
@@ -440,13 +437,11 @@ func (s *OCIService) CreateIpv6ByInstanceId(ctx context.Context, user *models.Oc
 		return "", fmt.Errorf("failed to get VNIC: %w", err)
 	}
 
-	// 检查是否已有IPv6
+	// 已有 IPv6 时直接返回，保证接口幂等
 	ipv6ListReq := core.ListIpv6sRequest{VnicId: vnicId}
 	ipv6ListResp, err := vnClient.ListIpv6s(ctx, ipv6ListReq)
-	if err == nil && len(ipv6ListResp.Items) > 0 {
-		if ipv6ListResp.Items[0].IpAddress != nil {
-			return "", fmt.Errorf("instance already has IPv6 address: %s", *ipv6ListResp.Items[0].IpAddress)
-		}
+	if err == nil && len(ipv6ListResp.Items) > 0 && ipv6ListResp.Items[0].IpAddress != nil {
+		return *ipv6ListResp.Items[0].IpAddress, nil
 	}
 
 	// 获取子网信息
@@ -463,19 +458,24 @@ func (s *OCIService) CreateIpv6ByInstanceId(ctx context.Context, user *models.Oc
 		return "", fmt.Errorf("failed to get VCN: %w", err)
 	}
 
-	// 检查VCN是否启用了IPv6
-	if len(vcnResp.Ipv6CidrBlocks) == 0 {
-		return "", fmt.Errorf("VCN does not have IPv6 enabled. Please enable IPv6 on VCN first via Oracle Cloud Console")
+	// 补齐整条 IPv6 链路：VCN /56、子网 /64、::/0 路由、安全列表 ::/0
+	compartmentId := user.OciTenantID
+	if instance.CompartmentId != nil && *instance.CompartmentId != "" {
+		compartmentId = *instance.CompartmentId
+	}
+	prefix, err := s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, &vcnResp.Vcn, &subnetResp.Subnet)
+	if err != nil {
+		return "", err
 	}
 
-	ipv6SubnetCidr := vcnResp.Ipv6CidrBlocks[0]
-
-	// 创建IPv6
 	createIpv6Req := core.CreateIpv6Request{
 		CreateIpv6Details: core.CreateIpv6Details{
-			VnicId:         vnicId,
-			Ipv6SubnetCidr: &ipv6SubnetCidr,
+			VnicId: vnicId,
 		},
+	}
+	// 只有子网存在多个前缀时才必须指定；单个前缀交给 OCI 自动分配。
+	if freshSubnet, err := vnClient.GetSubnet(ctx, subnetReq); err == nil && len(freshSubnet.Ipv6CidrBlocks) > 1 && prefix != "" {
+		createIpv6Req.CreateIpv6Details.Ipv6SubnetCidr = &prefix
 	}
 	createIpv6Resp, err := vnClient.CreateIpv6(ctx, createIpv6Req)
 	if err != nil {

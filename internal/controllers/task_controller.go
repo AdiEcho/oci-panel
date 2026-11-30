@@ -36,6 +36,7 @@ type CreateTaskRequest struct {
 	SSHKeyID        string  `json:"sshKeyId" binding:"required"`
 	Interval        int     `json:"interval"`
 	ExecuteOnce     bool    `json:"executeOnce"`
+	EnableIpv6      *bool   `json:"enableIpv6"`
 }
 
 func (tc *TaskController) CreateTask(c *gin.Context) {
@@ -85,6 +86,11 @@ func (tc *TaskController) CreateTask(c *gin.Context) {
 	if req.OperationSystem == "" {
 		req.OperationSystem = "Ubuntu"
 	}
+	// 未显式传入时保持旧行为（默认开启 IPv6）
+	enableIpv6 := true
+	if req.EnableIpv6 != nil {
+		enableIpv6 = *req.EnableIpv6
+	}
 
 	// 如果是只执行一次，状态设置为 pending，执行后变为 completed 或 error
 	status := "running"
@@ -105,6 +111,7 @@ func (tc *TaskController) CreateTask(c *gin.Context) {
 		Shape:           req.Shape,
 		OperationSystem: req.OperationSystem,
 		ImageId:         req.ImageId,
+		EnableIpv6:      enableIpv6,
 		SSHKeyID:        req.SSHKeyID,
 		Interval:        req.Interval,
 		Status:          status,

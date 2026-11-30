@@ -94,12 +94,13 @@ type VolumeInfo struct {
 
 // VCNInfo VCN信息
 type VCNInfo struct {
-	ID          string       `json:"id"`
-	DisplayName string       `json:"displayName"`
-	CIDRBlock   string       `json:"cidrBlock"`
-	State       string       `json:"state"`
-	CreateTime  string       `json:"createTime"`
-	Subnets     []SubnetInfo `json:"subnets"`
+	ID            string       `json:"id"`
+	DisplayName   string       `json:"displayName"`
+	CIDRBlock     string       `json:"cidrBlock"`
+	IPv6CIDRBlock string       `json:"ipv6CidrBlock,omitempty"`
+	State         string       `json:"state"`
+	CreateTime    string       `json:"createTime"`
+	Subnets       []SubnetInfo `json:"subnets"`
 }
 
 // SubnetInfo 子网信息
@@ -107,6 +108,7 @@ type SubnetInfo struct {
 	ID                 string `json:"id"`
 	DisplayName        string `json:"displayName"`
 	CIDRBlock          string `json:"cidrBlock"`
+	IPv6CIDRBlock      string `json:"ipv6CidrBlock,omitempty"`
 	AvailabilityDomain string `json:"availabilityDomain"`
 	State              string `json:"state"`
 	IsPublic           bool   `json:"isPublic"`
@@ -193,6 +195,7 @@ type OciCreateTask struct {
 	BootVolumeVpu   int64      `gorm:"column:boot_volume_vpu;default:10" json:"bootVolumeVpu"`
 	Architecture    string     `gorm:"column:architecture;default:ARM" json:"architecture"`
 	Shape           string     `gorm:"column:shape;not null;default:''" json:"shape"`
+	EnableIpv6      bool       `gorm:"column:enable_ipv6" json:"enableIpv6"`
 	Interval        int        `gorm:"column:interval;default:60" json:"interval"`
 	CreateNumbers   int        `gorm:"column:create_numbers;default:1" json:"createNumbers"`
 	SSHKeyID        string     `gorm:"column:ssh_key_id" json:"sshKeyId"`
@@ -430,7 +433,7 @@ func ErrorResponse(code int, message string) ResponseData {
 }
 
 func AutoMigrate(db *gorm.DB) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&OciUser{},
 		&OciCreateTask{},
 		&TaskLog{},
@@ -448,7 +451,13 @@ func AutoMigrate(db *gorm.DB) error {
 		&Bandwidth500Operation{},
 		&Bandwidth500Pool{},
 		&ProxyConfig{},
-	)
+	); err != nil {
+		return err
+	}
+	// 旧任务没有 enable_ipv6 列（迁移后为 NULL），按旧行为补成开启。
+	return db.Model(&OciCreateTask{}).
+		Where("enable_ipv6 IS NULL").
+		Update("enable_ipv6", true).Error
 }
 
 // ProxyConfig 代理配置（HTTP/HTTPS/SOCKS5），供 OCI 配置按需选用。

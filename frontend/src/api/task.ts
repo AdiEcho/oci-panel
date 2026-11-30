@@ -17,6 +17,7 @@ export interface TaskItem {
   successCount: number
   lastExecuteTime?: string
   lastMessage?: string
+  enableIpv6?: boolean
 }
 
 /** 任务执行日志。 */
@@ -42,6 +43,7 @@ export interface CreateTaskReq {
   sshKeyId: string
   interval: number
   executeOnce?: boolean
+  enableIpv6?: boolean
 }
 
 export const taskApi = {

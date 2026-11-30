@@ -132,6 +132,16 @@ export interface VolumeInfo {
 export interface VCNInfo {
   id: string
   displayName: string
+  cidrBlock?: string
+  ipv6CidrBlock?: string
+  createTime?: string
+  subnets?: {
+    id: string
+    displayName?: string
+    cidrBlock?: string
+    ipv6CidrBlock?: string
+    isPublic?: boolean
+  }[]
   [key: string]: unknown
 }
 

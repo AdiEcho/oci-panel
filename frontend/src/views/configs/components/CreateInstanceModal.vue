@@ -43,7 +43,8 @@ const form = reactive({
   imageId: '',
   sshKeyId: '',
   interval: 60,
-  isTaskMode: true
+  isTaskMode: true,
+  enableIpv6: true
 })
 
 const loadSSHKeys = async () => {
@@ -140,6 +141,7 @@ const reset = () => {
   form.sshKeyId = ''
   form.interval = 60
   form.isTaskMode = true
+  form.enableIpv6 = true
   selectedPresetId.value = ''
   availableImages.value = []
   filteredImages.value = []
@@ -179,7 +181,8 @@ const submit = async () => {
       imageId: form.imageId || undefined,
       sshKeyId: form.sshKeyId,
       interval: form.interval || 60,
-      executeOnce: !form.isTaskMode
+      executeOnce: !form.isTaskMode,
+      enableIpv6: form.enableIpv6
     })
     toast.success(form.isTaskMode ? '任务已创建，可在任务列表查看' : '实例创建请求已提交')
     emit('created')
@@ -318,6 +321,11 @@ const submit = async () => {
           <RouterLink to="/keys" class="text-primary hover:underline">密钥管理</RouterLink>
           中添加SSH公钥
         </p>
+      </div>
+      <div class="flex items-center gap-3 py-2">
+        <Switch v-model="form.enableIpv6" />
+        <span class="text-sm font-medium">启用 IPv6</span>
+        <span class="text-xs text-muted-foreground">（自动分配公网 IPv6，并放行路由与安全列表）</span>
       </div>
       <div class="flex items-center gap-3 py-2">
         <Switch v-model="form.isTaskMode" />

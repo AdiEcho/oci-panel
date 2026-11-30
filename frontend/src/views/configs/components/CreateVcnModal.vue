@@ -90,7 +90,7 @@ const submit = async () => {
       <div class="flex items-center justify-between rounded-lg border border-border p-4">
         <div>
           <p class="text-sm font-medium">启用 IPv6</p>
-          <p class="text-xs text-muted-foreground mt-1">为VCN分配 IPv6 CIDR 块</p>
+          <p class="text-xs text-muted-foreground mt-1">为VCN分配 IPv6 /56，并为子网分配 /64</p>
         </div>
         <Switch v-model="form.isIpv6Enabled" />
       </div>
@@ -98,9 +98,10 @@ const submit = async () => {
       <div class="rounded-lg bg-muted/30 p-4 text-xs text-muted-foreground space-y-1">
         <p>将同时创建:</p>
         <p>- Internet 网关 {{ form.displayName || 'oci-panel-vcn' }}-igw</p>
-        <p>- 默认路由 0.0.0.0/0 指向该网关</p>
+        <p>- 默认路由 0.0.0.0/0 与 ::/0 指向该网关</p>
         <p>- 公有子网 {{ form.displayName || 'oci-panel-vcn' }}-subnet（{{ form.cidrBlock || '10.0.0.0/16' }}）</p>
-        <p>- 安全列表入站放行所有协议（含 UDP/ICMP）与全部端口</p>
+        <p v-if="form.isIpv6Enabled">- 子网自动分配 IPv6 /64 前缀</p>
+        <p>- 安全列表入站放行所有协议（含 UDP/ICMP）与全部端口{{ form.isIpv6Enabled ? '，含 IPv6' : '' }}</p>
       </div>
     </div>
 

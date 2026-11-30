@@ -34,7 +34,7 @@ func extractOCIErrorMessage(err error) string {
 }
 
 type instanceCreator interface {
-	CreateInstance(context.Context, *models.OciUser, string, string, string, string, float64, float64, int, int64, string, string) error
+	CreateInstance(context.Context, *models.OciUser, string, string, string, string, float64, float64, int, int64, string, string, bool) error
 }
 
 type taskExecution struct {
@@ -212,7 +212,7 @@ func (s *TaskService) createInstance(ctx context.Context, task models.OciCreateT
 		return err, false
 	}
 	return s.ociService.CreateInstance(ctx, &user, task.OciRegion, task.Shape, task.Architecture, task.OperationSystem,
-		task.Ocpus, task.Memory, task.Disk, task.BootVolumeVpu, sshKey.PublicKey, task.ImageId), false
+		task.Ocpus, task.Memory, task.Disk, task.BootVolumeVpu, sshKey.PublicKey, task.ImageId, task.EnableIpv6), false
 }
 
 // Persist only execution fields. Save could overwrite a concurrent stop or
