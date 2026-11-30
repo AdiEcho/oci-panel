@@ -237,6 +237,7 @@ type TaskListResponse struct {
 	Disk            int     `json:"disk"`
 	Architecture    string  `json:"architecture"`
 	Shape           string  `json:"shape"`
+	EnableIpv6      bool    `json:"enableIpv6"`
 	Interval        int     `json:"interval"`
 	OperationSystem string  `json:"operationSystem"`
 	Status          string  `json:"status"`

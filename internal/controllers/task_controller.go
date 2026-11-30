@@ -195,6 +195,7 @@ func (tc *TaskController) TaskList(c *gin.Context) {
 			Disk:            t.Disk,
 			Architecture:    t.Architecture,
 			Shape:           t.Shape,
+			EnableIpv6:      t.EnableIpv6,
 			Interval:        t.Interval,
 			OperationSystem: t.OperationSystem,
 			Status:          t.Status,
