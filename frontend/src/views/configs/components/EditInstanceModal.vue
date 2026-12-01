@@ -41,7 +41,8 @@ const form = reactive({
   bootVolumeSize: 50,
   vpusPerGB: 10,
   currentIpv6: '',
-  keepBackup: false
+  keepBackup: false,
+  autoRestart: false // 修改规格后是否自动重启：默认关闭，避免意外停机
 })
 
 const bwForm = reactive({
@@ -155,6 +156,7 @@ watch(
       form.bootVolumeSize = props.instance.bootVolumeSize || 50
       form.vpusPerGB = props.instance.bootVolumeVpu || 10
       form.currentIpv6 = props.instance.ipv6 || ''
+      form.autoRestart = false
 
       bwForm.nlbId = ''
       elbOptions.value = []
@@ -206,15 +208,24 @@ const updateInstanceName = async () => {
 }
 
 const updateInstanceConfig = async () => {
+  // 后端仅在 autoRestart && 实例原本运行中 时才重启；提交前记录原始状态用于准确提示
+  const wasRunning = props.instance?.state === 'RUNNING'
   updating.value = true
   try {
     await instanceApi.updateConfig({
       userId: props.userId,
       instanceId: props.instance?.id,
       ocpus: form.ocpus,
-      memoryInGBs: form.memoryInGBs
+      memoryInGBs: form.memoryInGBs,
+      autoRestart: form.autoRestart
     })
-    toast.success('实例配置更新成功')
+    if (form.autoRestart) {
+      toast.success(
+        wasRunning ? '实例配置更新成功，实例已自动重启' : '实例配置更新成功；实例原为关机状态，未自动启动，请手动启动'
+      )
+    } else {
+      toast.success('实例配置更新成功，实例已保持关机，请手动启动')
+    }
     emit('refresh')
   } catch (error: any) {
     toast.error(error.message || '更新失败')
@@ -289,16 +300,28 @@ const startAutoRescue = async () => {
 const pollBwStatusUntilSettled = async (
   userId: string,
   instanceId: string,
-  expectedAction: 'enable' | 'disable' | 'migrate'
+  expectedAction: 'enable' | 'disable' | 'migrate',
+  baselineOperationId = ''
 ) => {
-  const maxAttempts = 30 // 30 * 2s = 60s
+  const maxAttempts = 120 // 120 * 5s = 10min，覆盖后端开启/关闭的最长等待时间
   for (let i = 0; i < maxAttempts; i++) {
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    if (!props.open) break // 弹窗关闭则停止弹窗内轮询
+    await new Promise(resolve => setTimeout(resolve, 5000))
+    if (!props.open) {
+      // 弹窗已关闭，停止弹窗内轮询
+      emit('refresh')
+      return false
+    }
     try {
       const res = await instanceApi.getStatus500Mbps(userId, instanceId)
       if (res.data) {
         bwStatus.value = res.data
+        const operationStatus = res.data.operationStatus || ''
+        // 只认本次动作之后产生的新 operation，避免被上一次遗留的终态误判
+        const operationSettled =
+          !!res.data.operationId &&
+          res.data.operationId !== baselineOperationId &&
+          ['succeeded', 'failed', 'rolled-back', 'repair-required'].includes(operationStatus)
+
         if (expectedAction === 'enable') {
           if (res.data.status === 'enabled') {
             toast.success(`500Mbps 开启成功！NLB 访问 IP: ${res.data.accessIp || '已就绪'}`)
@@ -306,8 +329,19 @@ const pollBwStatusUntilSettled = async (
             return true
           }
           if (res.data.status === 'repair-required' || res.data.status === 'failed') {
-            const err = res.data.actionBlockedReason || res.data.lastError || '开启 500Mbps 失败'
+            const err =
+              res.data.operationMessage || res.data.actionBlockedReason || res.data.lastError || '开启 500Mbps 失败'
             toast.error(err)
+            emit('refresh')
+            return false
+          }
+          if (operationSettled) {
+            if (operationStatus === 'succeeded') {
+              toast.success(`500Mbps 开启成功！NLB 访问 IP: ${res.data.accessIp || '已就绪'}`)
+              emit('refresh')
+              return true
+            }
+            toast.error(res.data.operationMessage || res.data.lastError || '开启 500Mbps 失败')
             emit('refresh')
             return false
           }
@@ -317,11 +351,21 @@ const pollBwStatusUntilSettled = async (
             emit('refresh')
             return true
           }
+          if (operationSettled && operationStatus !== 'succeeded') {
+            toast.error(res.data.operationMessage || res.data.lastError || '关闭 500Mbps 失败')
+            emit('refresh')
+            return false
+          }
         } else if (expectedAction === 'migrate') {
           if (res.data.mode === 'shared-ports' && res.data.status === 'enabled') {
             toast.success('已成功升级为共享池！')
             emit('refresh')
             return true
+          }
+          if (operationSettled && operationStatus !== 'succeeded') {
+            toast.error(res.data.operationMessage || res.data.lastError || '升级共享池失败')
+            emit('refresh')
+            return false
           }
         }
       }
@@ -329,6 +373,7 @@ const pollBwStatusUntilSettled = async (
       // 容忍临时网络波动
     }
   }
+  toast.warning('操作仍在进行，请稍后刷新查看结果')
   emit('refresh')
   return false
 }
@@ -345,6 +390,7 @@ const enable500Mbps = async () => {
     return
 
   updating.value = true
+  const baselineOperationId = bwStatus.value?.operationId || ''
   bwStatus.value = {
     status: 'enabling',
     enabled: null,
@@ -374,7 +420,7 @@ const enable500Mbps = async () => {
       nlbId: bwForm.mode === 'shared-ports' ? bwForm.nlbId || undefined : undefined
     })
     toast.info('500Mbps 开启任务已提交，正在等待 OCI 云端配置生效...')
-    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'enable')
+    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'enable', baselineOperationId)
   } catch (error: any) {
     toast.error(error.message || '开启失败')
     await fetchBwStatus(props.userId, props.instance.id)
@@ -388,6 +434,7 @@ const disable500Mbps = async () => {
   if (!confirm('确定要为该实例关闭 500Mbps 吗？实例将恢复原始路由。若保留 NLB/NAT，其他实例的访问不受影响。')) return
 
   updating.value = true
+  const baselineOperationId = bwStatus.value?.operationId || ''
   bwStatus.value = {
     status: 'disabling',
     enabled: null,
@@ -403,7 +450,7 @@ const disable500Mbps = async () => {
       retainNlb: bwForm.retainNlb
     })
     toast.info('500Mbps 关闭任务已提交，正在等待恢复实例网络配置...')
-    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'disable')
+    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'disable', baselineOperationId)
   } catch (error: any) {
     toast.error(error.message || '关闭失败')
     await fetchBwStatus(props.userId, props.instance.id)
@@ -416,12 +463,14 @@ const migrateToShared = async () => {
   if (!props.instance?.id) return
   if (
     !confirm(
-      '将把该实例现有的独享 NLB 原地改造为受管共享池（保留公网 IP 不变），并将通配端口转换为显式端口映射（默认 SSH 22）。完成后其他实例可直接共享该 NLB，确定继续吗？'
+      '将把该实例现有的独享 NLB 原地改造为受管共享池（保留公网 IP 不变），并将通配端口转换为显式端口映射（外部端口 ' +
+        `${bwForm.listenPort} -> 实例内部 ${bwForm.sshPort || 22}）。完成后其他实例可直接共享该 NLB，确定继续吗？`
     )
   )
     return
 
   updating.value = true
+  const baselineOperationId = bwStatus.value?.operationId || ''
   bwStatus.value = {
     status: 'migrating',
     enabled: null,
@@ -438,13 +487,13 @@ const migrateToShared = async () => {
         {
           id: 'ssh',
           protocol: 'TCP',
-          listenPort: 22,
+          listenPort: bwForm.listenPort,
           backendPort: bwForm.sshPort || 22
         }
       ]
     })
     toast.info('已提交升级共享池任务，正在生效...')
-    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'migrate')
+    await pollBwStatusUntilSettled(props.userId, props.instance.id, 'migrate', baselineOperationId)
   } catch (error: any) {
     toast.error(error.message || '迁移失败')
     await fetchBwStatus(props.userId, props.instance.id)
@@ -523,6 +572,18 @@ const resetBwStatus = async () => {
             <Input v-model.number="form.memoryInGBs" type="number" min="1" max="1024" />
           </div>
         </div>
+        <label class="flex items-start gap-2 mb-3 text-xs cursor-pointer">
+          <Checkbox v-model="form.autoRestart" class="mt-0.5" />
+          <span>
+            <span class="font-medium">修改后自动重启</span>
+            <span class="text-muted-foreground block mt-0.5">
+              修改需实例停止；关闭时只改规格并保持关机，需自行启动。
+            </span>
+            <span class="text-muted-foreground block">
+              开启后，若实例原为运行状态将自动重启（短暂停机）；原为关机则保持关机。
+            </span>
+          </span>
+        </label>
         <Button class="w-full" :disabled="updating" @click="updateInstanceConfig">
           <Loader2 v-if="updating" class="w-4 h-4 animate-spin" />
           修改CPU和内存
@@ -627,13 +688,13 @@ const resetBwStatus = async () => {
           <span>正在核验 500Mbps 状态与云端拓扑...</span>
         </div>
 
-        <!-- 2. 机型不支持 -->
+        <!-- 2. 机型不支持 / 当前不可开启（以后端 canEnable + actionBlockedReason 为准） -->
         <div
-          v-else-if="props.instance?.shape && !props.instance.shape.includes('E2.1.Micro')"
+          v-else-if="bwStatus && bwStatus.enabled !== true && !bwStatus.canEnable && bwStatus.status === 'disabled'"
           class="bg-muted/50 rounded-lg p-3 text-xs text-muted-foreground flex items-center gap-2"
         >
           <Info class="w-4 h-4 shrink-0 text-muted-foreground" />
-          <span>此实例机型不支持 500Mbps 功能，仅 VM.Standard.E2.1.Micro 实例支持。</span>
+          <span>{{ bwStatus.actionBlockedReason || '当前实例暂不支持或暂不可开启 500Mbps 功能。' }}</span>
         </div>
 
         <!-- 3. 进行中状态 -->

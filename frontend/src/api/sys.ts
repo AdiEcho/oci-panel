@@ -1,9 +1,8 @@
 import type { AxiosRequestConfig } from 'axios'
 import { get, post } from './http'
 
-/** 系统配置（密钥目录 / 日志级别 / 缓存开关）。 */
+/** 系统配置（日志级别 / 缓存开关）。 */
 export interface SysConfig {
-  keyDirPath: string
   logLevel: string
   cacheEnabled?: boolean
   cacheInterval?: number

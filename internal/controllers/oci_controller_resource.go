@@ -208,20 +208,6 @@ func (oc *OciController) GetConfigVCNs(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(vcns, "Success"))
 }
 
-// ClearConfigCache 刷新配置的缓存
-func (oc *OciController) ClearConfigCache(c *gin.Context) {
-	var req GetConfigDetailsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
-		return
-	}
-
-	// 重新获取并更新缓存
-	oc.schedulerService.RefreshCacheAsync(req.ConfigID)
-
-	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Cache refresh started"))
-}
-
 // GetTenantInfo 获取租户详情
 func (oc *OciController) GetTenantInfo(c *gin.Context) {
 	var req GetResourceRequest

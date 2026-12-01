@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,36 @@ const (
 	OpStatusRolledBack     = "rolled-back"
 	OpStatusRepairRequired = "repair-required"
 )
+
+// bandwidth500StaleAfter 是 enabling/disabling/migrating 中间状态的租约上限。
+// 超过该时间未完成的操作视为进程中断留下的残留状态，允许重新开启或重置，
+// 避免绑定永久卡在「进行中」而 UI 没有任何可用操作。
+const bandwidth500StaleAfter = 15 * time.Minute
+
+func isBandwidth500InProgress(status string) bool {
+	return status == StatusEnabling || status == StatusDisabling || status == StatusMigrating
+}
+
+// isBandwidth500BindingStale 判断中间状态是否已超过租约。
+// UpdatedAt 缺失（迁移前旧记录）按 stale 处理，避免旧数据永久锁死实例。
+func isBandwidth500BindingStale(binding *models.Bandwidth500Binding, now time.Time) bool {
+	if binding == nil || !isBandwidth500InProgress(binding.Status) {
+		return false
+	}
+	if binding.UpdatedAt.IsZero() {
+		return true
+	}
+	return now.Sub(binding.UpdatedAt) > bandwidth500StaleAfter
+}
+
+// normalizeBandwidth500SSHPort 与开启流程的默认值保持一致：
+// 旧绑定迁移后 ssh_port 可能为 0，比较配置前必须归一为 22。
+func normalizeBandwidth500SSHPort(port int) int {
+	if port <= 0 || port > 65535 {
+		return 22
+	}
+	return port
+}
 
 // Bandwidth500Service 提供 500Mbps 共享 NAT/NLB 生命周期、状态识别与迁移管理
 type Bandwidth500Service struct {
@@ -105,6 +136,60 @@ func ClassifyOCIError(err error) error {
 func shortInstanceHash(instanceID string) string {
 	h := sha256.Sum256([]byte(instanceID))
 	return hex.EncodeToString(h[:])[:8]
+}
+
+// desiredEndpoints 按模式推导开启后的端点集合：共享模式为空时使用默认 SSH 映射，独享模式为全端口。
+func desiredEndpoints(mode string, sshPort int, mappings []models.Bandwidth500Endpoint) []models.Bandwidth500Endpoint {
+	if mode == ModeSharedPorts {
+		if len(mappings) == 0 {
+			return []models.Bandwidth500Endpoint{
+				{
+					ID:          "ssh",
+					Protocol:    "TCP",
+					ListenPort:  2202,
+					BackendPort: sshPort,
+				},
+			}
+		}
+		return mappings
+	}
+	return []models.Bandwidth500Endpoint{
+		{
+			ID:          "all-ports",
+			Protocol:    "TCP_AND_UDP",
+			ListenPort:  0,
+			BackendPort: 0,
+		},
+	}
+}
+
+// normalizedEndpoints 归一化端口映射：忽略展示用 ID、协议统一大写，并按协议/端口稳定排序。
+func normalizedEndpoints(endpoints []models.Bandwidth500Endpoint) []models.Bandwidth500Endpoint {
+	normalized := make([]models.Bandwidth500Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		normalized = append(normalized, models.Bandwidth500Endpoint{
+			Protocol:    strings.ToUpper(strings.TrimSpace(ep.Protocol)),
+			ListenPort:  ep.ListenPort,
+			BackendPort: ep.BackendPort,
+		})
+	}
+	sort.SliceStable(normalized, func(i, j int) bool {
+		if normalized[i].Protocol != normalized[j].Protocol {
+			return normalized[i].Protocol < normalized[j].Protocol
+		}
+		if normalized[i].ListenPort != normalized[j].ListenPort {
+			return normalized[i].ListenPort < normalized[j].ListenPort
+		}
+		return normalized[i].BackendPort < normalized[j].BackendPort
+	})
+	return normalized
+}
+
+// endpointMappingsDigest 生成端口映射集合的规范化摘要，用于判断重复开启是否同配置。
+func endpointMappingsDigest(endpoints []models.Bandwidth500Endpoint) string {
+	payload, _ := json.Marshal(normalizedEndpoints(endpoints))
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // GetPrimaryVnicAndIP 获取实例的主 VNIC 及主私有 IP（确定性选择，避免随机取第0项）
@@ -183,7 +268,7 @@ func (s *Bandwidth500Service) GetPrimaryVnicAndIP(ctx context.Context, user *mod
 	return primaryVnic, privateIP, nil
 }
 
-// waitForWorkRequest 等待 NLB 异步工作请求完成
+// waitForWorkRequest 等待 NLB 异步工作请求完成；失败时拉取 work request errors 以便 UI 展示真实原因。
 func (s *Bandwidth500Service) waitForWorkRequest(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, workRequestID *string) error {
 	if workRequestID == nil || *workRequestID == "" {
 		return nil
@@ -212,6 +297,9 @@ func (s *Bandwidth500Service) waitForWorkRequest(ctx context.Context, nlbClient 
 		case networkloadbalancer.OperationStatusSucceeded:
 			return nil
 		case networkloadbalancer.OperationStatusFailed:
+			if detail := s.fetchWorkRequestErrorDetails(timeoutCtx, nlbClient, *workRequestID, wrResp.CompartmentId); detail != "" {
+				return fmt.Errorf("NLB work request %s failed: %s", *workRequestID, detail)
+			}
 			return fmt.Errorf("NLB work request %s failed", *workRequestID)
 		case networkloadbalancer.OperationStatusCanceled:
 			return fmt.Errorf("NLB work request %s was canceled", *workRequestID)
@@ -219,6 +307,61 @@ func (s *Bandwidth500Service) waitForWorkRequest(ctx context.Context, nlbClient 
 
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// fetchWorkRequestErrorDetails 读取失败 work request 的前几条错误（code: message）。
+// 查询失败或结果为空时返回空字符串，不影响主流程；分页最多读取 3 页且只取前 3 条。
+func (s *Bandwidth500Service) fetchWorkRequestErrorDetails(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, workRequestID string, compartmentID *string) string {
+	if compartmentID == nil || *compartmentID == "" {
+		return ""
+	}
+	limit := 20
+	var page *string
+	items := make([]networkloadbalancer.WorkRequestError, 0, 3)
+	for pageNum := 0; pageNum < 3 && len(items) < 3; pageNum++ {
+		resp, err := nlbClient.ListWorkRequestErrors(ctx, networkloadbalancer.ListWorkRequestErrorsRequest{
+			WorkRequestId: &workRequestID,
+			CompartmentId: compartmentID,
+			Page:          page,
+			Limit:         &limit,
+		})
+		if err != nil {
+			break
+		}
+		items = append(items, resp.Items...)
+		if resp.OpcNextPage == nil || *resp.OpcNextPage == "" {
+			break
+		}
+		page = resp.OpcNextPage
+	}
+	return formatWorkRequestErrorDetails(items, 3)
+}
+
+// formatWorkRequestErrorDetails 把 work request errors 拼成单行摘要；跳过空条目。
+func formatWorkRequestErrorDetails(items []networkloadbalancer.WorkRequestError, max int) string {
+	parts := make([]string, 0, max)
+	for _, item := range items {
+		if len(parts) >= max {
+			break
+		}
+		code := ""
+		if item.Code != nil {
+			code = strings.TrimSpace(*item.Code)
+		}
+		message := ""
+		if item.Message != nil {
+			message = strings.TrimSpace(*item.Message)
+		}
+		switch {
+		case code != "" && message != "":
+			parts = append(parts, code+": "+message)
+		case code != "":
+			parts = append(parts, code)
+		case message != "":
+			parts = append(parts, message)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // GetInstance500MbpsStatus 获取指定实例的 500Mbps 状态（包含持久化绑定核验与历史旧配置只读识别）
@@ -275,7 +418,29 @@ func (s *Bandwidth500Service) GetInstance500MbpsStatus(ctx context.Context, user
 	dbErr := database.GetDB().Where("instance_id = ?", instanceID).First(&binding).Error
 	if dbErr == nil {
 		// 数据库中存在记录
-		if binding.Status == StatusEnabling || binding.Status == StatusDisabling || binding.Status == StatusMigrating {
+		if isBandwidth500InProgress(binding.Status) {
+			if isBandwidth500BindingStale(&binding, time.Now()) {
+				reason := binding.LastError
+				if reason == "" {
+					reason = fmt.Sprintf("上一次操作 (%s) 已超过 %s 未完成，可重新开启或重置状态", binding.Status, bandwidth500StaleAfter)
+				}
+				return decorateSummaryWithOp(&models.Bandwidth500Summary{
+					Status:              StatusRepairRequired,
+					Enabled:             &falseVal,
+					Mode:                binding.Mode,
+					Source:              "binding",
+					NlbID:               binding.NlbID,
+					AccessIP:            binding.ObservedIP,
+					CanEnable:           true,
+					CanDisable:          binding.RouteTableID != "",
+					ActionBlockedReason: reason,
+					LastError:           reason,
+					Health:              "unhealthy",
+					Connectivity:        "unverified",
+					Freshness:           "fresh",
+					ObservedAt:          time.Now().UTC().Format(time.RFC3339),
+				}), nil
+			}
 			return decorateSummaryWithOp(&models.Bandwidth500Summary{
 				Status:              binding.Status,
 				Enabled:             nil, // 未完成状态不为 true 也不为 false
@@ -627,9 +792,7 @@ type PlanResponse struct {
 
 // Plan500Mbps 执行只读预检并生成执行计划（不创建资源、不修改云端）
 func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciUser, req PlanRequest) (*PlanResponse, error) {
-	if req.SSHPort <= 0 || req.SSHPort > 65535 {
-		req.SSHPort = 22
-	}
+	req.SSHPort = normalizeBandwidth500SSHPort(req.SSHPort)
 	if req.Mode == "" {
 		req.Mode = ModeDedicated
 	}
@@ -729,6 +892,14 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 			tags := nlb.FreeformTags
 			if tags != nil && tags[tagManagedKey] == tagManagedVal && tags[tagFeatureKey] == tagFeatureVal {
 				if tags[tagModeKey] == ModeSharedPorts {
+					if nlb.Id == nil {
+						continue
+					}
+					// 计划阶段也校验 VCN，避免预检承诺复用而执行时被拒
+					if _, vcnErr := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, *nlb.Id, vcnID); vcnErr != nil {
+						log.Printf("Plan500Mbps: 跳过候选共享 NLB %s: %v", *nlb.Id, vcnErr)
+						continue
+					}
 					resp.CanReuseNlb = true
 					resp.NlbID = *nlb.Id
 					for _, ip := range nlb.IpAddresses {
@@ -814,9 +985,7 @@ type EnableRequest struct {
 
 // Enable500MbpsOrchestrated 经过编排与安全加固的 500Mbps 开启入口
 func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, user *models.OciUser, req EnableRequest) (string, error) {
-	if req.SSHPort <= 0 || req.SSHPort > 65535 {
-		req.SSHPort = 22
-	}
+	req.SSHPort = normalizeBandwidth500SSHPort(req.SSHPort)
 	if req.Mode == "" {
 		req.Mode = ModeDedicated
 	}
@@ -855,22 +1024,41 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 	var existingBinding models.Bandwidth500Binding
 	if err := database.GetDB().Where("instance_id = ?", req.InstanceID).First(&existingBinding).Error; err == nil {
 		if existingBinding.Status == StatusEnabled && existingBinding.ObservedIP != "" {
-			// 同配置幂等返回
-			return existingBinding.ObservedIP, nil
+			// 仅当模式、SSH 端口、端口映射完全一致时才幂等返回旧 IP，避免静默沿用旧配置
+			var storedEndpoints []models.Bandwidth500Endpoint
+			_ = json.Unmarshal([]byte(existingBinding.TargetEndpoints), &storedEndpoints)
+			wanted := desiredEndpoints(req.Mode, req.SSHPort, req.Mappings)
+			sameConfig := existingBinding.Mode == req.Mode &&
+				normalizeBandwidth500SSHPort(existingBinding.SSHPort) == req.SSHPort &&
+				endpointMappingsDigest(storedEndpoints) == endpointMappingsDigest(wanted)
+			if sameConfig {
+				return existingBinding.ObservedIP, nil
+			}
+			return "", fmt.Errorf("500Mbps 配置已变更，请先关闭 500Mbps 再重新开启")
 		}
-		if existingBinding.Status == StatusEnabling {
-			return "", fmt.Errorf("该实例当前正在开启中，请稍候再试")
+		if isBandwidth500InProgress(existingBinding.Status) {
+			if !isBandwidth500BindingStale(&existingBinding, time.Now()) {
+				return "", fmt.Errorf("该实例当前正在执行操作 (%s)，请稍候再试", existingBinding.Status)
+			}
+			log.Printf("Enable500MbpsOrchestrated: 实例 %s 的 %s 状态已超过 %s，视为中断残留，允许重新开启", req.InstanceID, existingBinding.Status, bandwidth500StaleAfter)
 		}
 	}
 
-	// 4. 保存原始快照 (VNIC 原 RouteTableId, SkipSourceDestCheck)
-	snapshot := models.Bandwidth500OriginalSnapshot{
-		RouteTableID:        vnic.RouteTableId,
-		SkipSourceDestCheck: vnic.SkipSourceDestCheck,
-		NsgIDs:              vnic.NsgIds,
-		HadExplicitRoute:    vnic.RouteTableId != nil && *vnic.RouteTableId != "",
+	// 4. 保存原始快照：已有快照必须复用，不能对已改造的 VNIC 重新采样。
+	originalSnapshot := existingBinding.OriginalSnapshot
+	if originalSnapshot == "" {
+		snapshot := models.Bandwidth500OriginalSnapshot{
+			RouteTableID:        vnic.RouteTableId,
+			SkipSourceDestCheck: vnic.SkipSourceDestCheck,
+			NsgIDs:              vnic.NsgIds,
+			HadExplicitRoute:    vnic.RouteTableId != nil && *vnic.RouteTableId != "",
+		}
+		snapshotBytes, err := json.Marshal(snapshot)
+		if err != nil {
+			return "", fmt.Errorf("保存 VNIC 原始快照失败: %w", err)
+		}
+		originalSnapshot = string(snapshotBytes)
 	}
-	snapshotBytes, _ := json.Marshal(snapshot)
 
 	// 创建/更新数据库绑定记录为 enabling
 	bindingID := uuid.New().String()
@@ -885,13 +1073,17 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 		Region:           user.OciRegion,
 		VcnID:            vcnID,
 		Mode:             req.Mode,
+		SSHPort:          req.SSHPort,
 		VnicID:           *vnic.Id,
 		PrivateIP:        privateIP,
-		OriginalSnapshot: string(snapshotBytes),
+		OriginalSnapshot: originalSnapshot,
 		Status:           StatusEnabling,
 		LastError:        "",
 	}
-	_ = database.GetDB().Save(&binding).Error
+	// 快照必须先落库：写库失败时绝不能继续修改 VNIC，否则之后无法恢复原始路由。
+	if err := database.GetDB().Save(&binding).Error; err != nil {
+		return "", fmt.Errorf("保存 500Mbps 绑定状态失败，未修改 VNIC: %w", err)
+	}
 
 	op := models.Bandwidth500Operation{
 		ID:         uuid.New().String(),
@@ -949,23 +1141,13 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 	var endpoints []models.Bandwidth500Endpoint
 
 	if req.Mode == ModeSharedPorts {
-		// 共享模式：优先使用预建/指定的 ELB 池，其次复用既有共享池或原地升级独享 NLB 规避配额超限
+		// 共享模式：优先使用预建/指定的 ELB 池，其次复用同 VCN 既有共享池，否则新建；绝不改动其它实例资源
 		nlbID, publicIP, err = s.acquireSharedNlb(ctx, user, nlbClient, compartmentID, *vnic.SubnetId, vcnID, req.NLBID)
 		if err != nil {
 			return "", recordFailure(err, "failed to ensure shared NLB")
 		}
 
-		if len(req.Mappings) == 0 {
-			req.Mappings = []models.Bandwidth500Endpoint{
-				{
-					ID:          "ssh",
-					Protocol:    "TCP",
-					ListenPort:  2202,
-					BackendPort: req.SSHPort,
-				},
-			}
-		}
-		endpoints = req.Mappings
+		endpoints = desiredEndpoints(req.Mode, req.SSHPort, req.Mappings)
 
 		// 为该实例创建监听器与后端集合
 		err = s.ensureInstanceEndpoints(ctx, nlbClient, nlbID, req.InstanceID, privateIP, endpoints)
@@ -978,14 +1160,7 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 		if err != nil {
 			return "", recordFailure(err, "failed to ensure dedicated NLB")
 		}
-		endpoints = []models.Bandwidth500Endpoint{
-			{
-				ID:          "all-ports",
-				Protocol:    "TCP_AND_UDP",
-				ListenPort:  0,
-				BackendPort: 0,
-			},
-		}
+		endpoints = desiredEndpoints(req.Mode, req.SSHPort, req.Mappings)
 	}
 
 	binding.NlbID = nlbID
@@ -1087,19 +1262,30 @@ func (s *Bandwidth500Service) ensureNatGateway(ctx context.Context, vnClient cor
 
 // ensureDedicatedNlb 确保独享全端口 NLB（幂等支持，若已存在且正常则复用）
 func (s *Bandwidth500Service) ensureDedicatedNlb(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, instanceID, privateIP string, sshPort int) (string, string, error) {
-	// 查找是否已存在为该实例创建的受管 NLB
+	// 查找是否已存在为该实例创建的受管 NLB。列表失败必须返回，
+	// 否则瞬时错误会被误判为「不存在」并重复创建第二个 NLB。
 	listResp, err := nlbClient.ListNetworkLoadBalancers(ctx, networkloadbalancer.ListNetworkLoadBalancersRequest{
 		CompartmentId:  &compartmentID,
 		LifecycleState: networkloadbalancer.ListNetworkLoadBalancersLifecycleStateActive,
 	})
-	if err == nil && listResp.NetworkLoadBalancerCollection.Items != nil {
+	if err != nil {
+		return "", "", fmt.Errorf("获取网络负载均衡器列表失败: %w", ClassifyOCIError(err))
+	}
+	if listResp.NetworkLoadBalancerCollection.Items != nil {
 		for _, nlb := range listResp.NetworkLoadBalancerCollection.Items {
-			if isManagedNlbForInstance(nlb.FreeformTags, instanceID) {
-				pubIP := getPublicIPFromNlbAddresses(nlb.IpAddresses)
-				if pubIP != "" {
-					return *nlb.Id, pubIP, nil
+			if nlb.Id == nil || !isManagedNlbForInstance(nlb.FreeformTags, instanceID) {
+				continue
+			}
+			nlbID := *nlb.Id
+			pubIP := getPublicIPFromNlbAddresses(nlb.IpAddresses)
+			if pubIP == "" {
+				// 已存在的实例 NLB 暂无公网 IP：等待其分配完成；仍无则报错，不得新建第二个。
+				pubIP, err = s.waitForNlbActiveAndPublicIP(ctx, nlbClient, nlbID)
+				if err != nil {
+					return "", "", fmt.Errorf("实例专属 NLB %s 已存在但未获得公网 IP: %w", nlbID, err)
 				}
 			}
+			return nlbID, pubIP, nil
 		}
 	}
 
@@ -1164,49 +1350,84 @@ func (s *Bandwidth500Service) ensureDedicatedNlb(ctx context.Context, nlbClient 
 	return nlbID, pubIP, nil
 }
 
-// ensureSharedNlb 确保同 VCN 存在受管共享 NLB (优先复用既有共享池；若无共享池但有同 VCN 独享 NLB，则原地升级为共享池规避配额超限)
-func (s *Bandwidth500Service) ensureSharedNlb(ctx context.Context, user *models.OciUser, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, vcnID string) (string, string, error) {
-	poolID := fmt.Sprintf("pool-%s", vcnID[:min(8, len(vcnID))])
+// fetchNlbSameVcn 读取 NLB 详情并校验其子网属于指定 VCN。
+// 无法确认所属 VCN（子网缺失 / GetSubnet 失败 / VCN 不一致）时返回错误，调用方必须跳过该 NLB。
+func (s *Bandwidth500Service) fetchNlbSameVcn(ctx context.Context, vnClient core.VirtualNetworkClient, nlbClient networkloadbalancer.NetworkLoadBalancerClient, nlbID, vcnID string) (*networkloadbalancer.NetworkLoadBalancer, error) {
+	detail, err := nlbClient.GetNetworkLoadBalancer(ctx, networkloadbalancer.GetNetworkLoadBalancerRequest{
+		NetworkLoadBalancerId: &nlbID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("获取 NLB %s 详情失败: %w", nlbID, ClassifyOCIError(err))
+	}
+	if detail.LifecycleState != networkloadbalancer.LifecycleStateActive {
+		return nil, fmt.Errorf("NLB %s 当前状态为 %s，暂不可复用", nlbID, detail.LifecycleState)
+	}
+	nlb := detail.NetworkLoadBalancer
+	if strings.TrimSpace(vcnID) == "" {
+		return nil, fmt.Errorf("缺少目标 VCN，无法校验 NLB %s 所属 VCN", nlbID)
+	}
+	if detail.SubnetId == nil || *detail.SubnetId == "" {
+		return nil, fmt.Errorf("NLB %s 未关联子网，无法确认所属 VCN", nlbID)
+	}
+	subnetResp, err := vnClient.GetSubnet(ctx, core.GetSubnetRequest{SubnetId: detail.SubnetId})
+	if err != nil {
+		return nil, fmt.Errorf("查询 NLB %s 子网 %s 失败: %w", nlbID, *detail.SubnetId, ClassifyOCIError(err))
+	}
+	if subnetResp.VcnId == nil || *subnetResp.VcnId != vcnID {
+		actual := ""
+		if subnetResp.VcnId != nil {
+			actual = *subnetResp.VcnId
+		}
+		return nil, fmt.Errorf("NLB %s 属于 VCN %s，与目标 VCN %s 不一致", nlbID, actual, vcnID)
+	}
+	return &nlb, nil
+}
 
-	// 查找已有共享 NLB
+// ensureSharedNlb 确保同 VCN 存在受管共享 NLB：
+// 仅复用 VCN 一致、状态可用且有公网 IP 的既有共享池；找不到就新建池 NLB，不修改其它实例的资源。
+func (s *Bandwidth500Service) ensureSharedNlb(ctx context.Context, user *models.OciUser, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, vcnID string) (string, string, error) {
+	poolID := s.poolIDForVcn(vcnID)
+
+	vnClient, err := s.ociService.GetVirtualNetworkClient(user)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get virtual network client: %w", err)
+	}
+
+	// 查找已有共享 NLB。列表失败必须直接返回：静默跳过会误判为「没有共享池」而创建第二个 NLB。
 	listResp, err := nlbClient.ListNetworkLoadBalancers(ctx, networkloadbalancer.ListNetworkLoadBalancersRequest{
 		CompartmentId:  &compartmentID,
 		LifecycleState: networkloadbalancer.ListNetworkLoadBalancersLifecycleStateActive,
 	})
-	if err == nil && listResp.NetworkLoadBalancerCollection.Items != nil {
+	if err != nil {
+		return "", "", fmt.Errorf("获取网络负载均衡器列表失败: %w", ClassifyOCIError(err))
+	}
+	if listResp.NetworkLoadBalancerCollection.Items != nil {
 		for _, nlb := range listResp.NetworkLoadBalancerCollection.Items {
+			if nlb.Id == nil {
+				continue
+			}
 			tags := nlb.FreeformTags
-			if tags != nil && tags[tagManagedKey] == tagManagedVal && tags[tagFeatureKey] == tagFeatureVal && tags[tagModeKey] == ModeSharedPorts {
-				pubIP := getPublicIPFromNlbAddresses(nlb.IpAddresses)
-				if pubIP != "" {
-					return *nlb.Id, pubIP, nil
+			if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal || tags[tagModeKey] != ModeSharedPorts {
+				continue
+			}
+			nlbID := *nlb.Id
+			// 复用前必须校验 VCN，避免把其它 VCN 的 NLB 后端指向当前实例私有 IP
+			detail, verifyErr := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, nlbID, vcnID)
+			if verifyErr != nil {
+				log.Printf("ensureSharedNlb: 跳过候选共享 NLB %s: %v", nlbID, verifyErr)
+				continue
+			}
+			publicIP := getPublicIPFromNlbAddresses(detail.IpAddresses)
+			if publicIP == "" {
+				// 已存在的同 VCN 受管 NLB 暂时没有公网 IP：等待它完成配置；
+				// 若仍拿不到则返回错误，绝不能 fallthrough 再建一个 NLB。
+				log.Printf("ensureSharedNlb: 共享 NLB %s 暂无公网 IP，等待其分配", nlbID)
+				publicIP, verifyErr = s.waitForNlbActiveAndPublicIP(ctx, nlbClient, nlbID)
+				if verifyErr != nil {
+					return "", "", fmt.Errorf("共享 NLB %s 已存在但未获得公网 IP: %w", nlbID, verifyErr)
 				}
 			}
-		}
-
-		// 若未找到共享 NLB，但发现同 compartment 存在独享受管 NLB，尝试自动迁移为共享模式以规避配额限制
-		if user != nil {
-			for _, nlb := range listResp.NetworkLoadBalancerCollection.Items {
-				tags := nlb.FreeformTags
-				if tags != nil && tags[tagManagedKey] == tagManagedVal && tags[tagInstanceKey] != "" {
-					targetInstID := tags[tagInstanceKey]
-					log.Printf("ensureSharedNlb: 发现已有独享 NLB %s (实例 %s)，尝试自动升级为共享池以规避 NLB 配额超限...", *nlb.Id, targetInstID)
-					migErr := s.migrateLegacyNlbToSharedLocked(ctx, user, MigrateLegacyRequest{
-						InstanceID: targetInstID,
-						SSHPort:    22,
-					})
-					if migErr == nil {
-						pubIP := getPublicIPFromNlbAddresses(nlb.IpAddresses)
-						if pubIP != "" {
-							log.Printf("ensureSharedNlb: 成功将独享 NLB %s 升级为共享池，访问 IP: %s", *nlb.Id, pubIP)
-							return *nlb.Id, pubIP, nil
-						}
-					} else {
-						log.Printf("ensureSharedNlb: 自动升级已有独享 NLB 失败: %v，将尝试创建新共享 NLB", migErr)
-					}
-					break
-				}
-			}
+			return nlbID, publicIP, nil
 		}
 	}
 
@@ -1292,7 +1513,10 @@ func (s *Bandwidth500Service) ensureInstanceEndpoints(ctx context.Context, nlbCl
 			return fmt.Errorf("failed to create backend set %s: %w", bsName, err)
 		}
 		if err == nil {
-			_ = s.waitForWorkRequest(ctx, nlbClient, bsResp.OpcWorkRequestId)
+			// 创建请求已受理不代表生效：work request 失败必须上抛，不能把 binding 置为 enabled
+			if waitErr := s.waitForWorkRequest(ctx, nlbClient, bsResp.OpcWorkRequestId); waitErr != nil {
+				return fmt.Errorf("backend set %s 创建未成功: %w", bsName, waitErr)
+			}
 		}
 
 		// 2. 创建 Listener
@@ -1309,10 +1533,133 @@ func (s *Bandwidth500Service) ensureInstanceEndpoints(ctx context.Context, nlbCl
 			return fmt.Errorf("failed to create listener %s: %w", lsName, err)
 		}
 		if err == nil {
-			_ = s.waitForWorkRequest(ctx, nlbClient, lsResp.OpcWorkRequestId)
+			if waitErr := s.waitForWorkRequest(ctx, nlbClient, lsResp.OpcWorkRequestId); waitErr != nil {
+				return fmt.Errorf("listener %s 创建未成功: %w", lsName, waitErr)
+			}
 		}
 	}
 
+	return nil
+}
+
+// removeInstanceEndpoints 删除某实例在共享 NLB 上的 Listener 与 BackendSet（按实例短哈希匹配名称）。
+// 必须先删 Listener 再删 BackendSet；删除请求的 work request 失败会作为错误返回，不做静默忽略。
+func (s *Bandwidth500Service) removeInstanceEndpoints(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, nlbID, instanceID string) error {
+	detail, err := nlbClient.GetNetworkLoadBalancer(ctx, networkloadbalancer.GetNetworkLoadBalancerRequest{
+		NetworkLoadBalancerId: &nlbID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil // NLB 已不存在，无需清理
+		}
+		return fmt.Errorf("failed to get NLB %s: %w", nlbID, ClassifyOCIError(err))
+	}
+
+	instHash := shortInstanceHash(instanceID)
+	var errs []error
+
+	listenerNames := make([]string, 0, len(detail.Listeners))
+	for name := range detail.Listeners {
+		if strings.Contains(name, instHash) {
+			listenerNames = append(listenerNames, name)
+		}
+	}
+	sort.Strings(listenerNames)
+	for _, name := range listenerNames {
+		listenerName := name
+		resp, delErr := nlbClient.DeleteListener(ctx, networkloadbalancer.DeleteListenerRequest{
+			NetworkLoadBalancerId: &nlbID,
+			ListenerName:          &listenerName,
+		})
+		if delErr != nil {
+			if isNotFoundError(delErr) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("failed to delete listener %s: %w", name, delErr))
+			continue
+		}
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, resp.OpcWorkRequestId); waitErr != nil {
+			errs = append(errs, fmt.Errorf("listener %s 删除未成功: %w", name, waitErr))
+		}
+	}
+
+	backendSetNames := make([]string, 0, len(detail.BackendSets))
+	for name := range detail.BackendSets {
+		if strings.Contains(name, instHash) {
+			backendSetNames = append(backendSetNames, name)
+		}
+	}
+	sort.Strings(backendSetNames)
+	for _, name := range backendSetNames {
+		backendSetName := name
+		resp, delErr := nlbClient.DeleteBackendSet(ctx, networkloadbalancer.DeleteBackendSetRequest{
+			NetworkLoadBalancerId: &nlbID,
+			BackendSetName:        &backendSetName,
+		})
+		if delErr != nil {
+			if isNotFoundError(delErr) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("failed to delete backend set %s: %w", name, delErr))
+			continue
+		}
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, resp.OpcWorkRequestId); waitErr != nil {
+			errs = append(errs, fmt.Errorf("backend set %s 删除未成功: %w", name, waitErr))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// deleteNlbIfUnused 删除已无其它 enabled 成员的受管 NLB。
+// allowShared 为 false 时不删共享池 NLB（池由池生命周期管理，实例终止只释放成员）。
+func (s *Bandwidth500Service) deleteNlbIfUnused(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, nlbID, instanceID string, allowShared bool) error {
+	var otherMembers int64
+	database.GetDB().Model(&models.Bandwidth500Binding{}).
+		Where("nlb_id = ? AND instance_id != ? AND status = ?", nlbID, instanceID, StatusEnabled).
+		Count(&otherMembers)
+	if otherMembers > 0 {
+		return nil
+	}
+
+	detail, err := nlbClient.GetNetworkLoadBalancer(ctx, networkloadbalancer.GetNetworkLoadBalancerRequest{
+		NetworkLoadBalancerId: &nlbID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			s.deletePoolRecord(nlbID)
+			return nil
+		}
+		return fmt.Errorf("failed to get NLB %s: %w", nlbID, ClassifyOCIError(err))
+	}
+
+	tags := detail.FreeformTags
+	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
+		return nil // 非面板受管资源，绝不删除
+	}
+	if !allowShared && tags[tagModeKey] == ModeSharedPorts {
+		return nil
+	}
+	if tags[tagInstanceKey] != "" {
+		if tags[tagInstanceKey] != instanceID {
+			return nil // 属于其它实例
+		}
+	} else {
+		// 无实例标签的受管 NLB：只有确认所有监听器都属于该实例时才删除
+		instHash := shortInstanceHash(instanceID)
+		for name := range detail.Listeners {
+			if !strings.Contains(name, instHash) {
+				return nil
+			}
+		}
+	}
+
+	if _, err := nlbClient.DeleteNetworkLoadBalancer(ctx, networkloadbalancer.DeleteNetworkLoadBalancerRequest{
+		NetworkLoadBalancerId: &nlbID,
+	}); err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("failed to delete NLB %s: %w", nlbID, ClassifyOCIError(err))
+	}
+	s.deletePoolRecord(nlbID)
 	return nil
 }
 
@@ -1442,105 +1789,58 @@ func (s *Bandwidth500Service) Disable500MbpsOrchestrated(ctx context.Context, us
 		}
 	}
 
-	// 如果没有原始快照（如历史遗留实例），查找默认路由表恢复
-	if targetRtID == nil {
-		emptyStr := ""
-		targetRtID = &emptyStr // 清空 VNIC 级路由，继承子网路由
+	// 如果没有原始快照（如历史遗留实例），先读 VNIC 再读子网，取子网路由表恢复，禁止用空字符串覆盖
+	restoreRtID, err := s.resolveRestoreRouteTableID(ctx, vnClient, vnic, targetRtID)
+	if err != nil {
+		return s.markBindingRepairRequired(&binding, hasBinding, fmt.Errorf("failed to resolve restore route table: %w", err))
 	}
 
-	// 更新 VNIC 恢复原有路由
-	_, err = vnClient.UpdateVnic(ctx, core.UpdateVnicRequest{
+	// 更新 VNIC：一并恢复路由表与 SkipSourceDestCheck；失败不得把 binding 置为 disabled
+	if _, err := vnClient.UpdateVnic(ctx, core.UpdateVnicRequest{
 		VnicId: vnic.Id,
 		UpdateVnicDetails: core.UpdateVnicDetails{
 			SkipSourceDestCheck: &skipCheck,
-			RouteTableId:        targetRtID,
+			RouteTableId:        &restoreRtID,
 		},
-	})
-	if err != nil {
-		log.Printf("Warning: failed to restore VNIC route table for %s: %v", req.InstanceID, err)
+	}); err != nil {
+		return s.markBindingRepairRequired(&binding, hasBinding, fmt.Errorf("failed to restore VNIC route table: %w", err))
 	}
 
 	// 2. 解除 NLB 上的本实例端口映射与后端
 	nlbClient, err := s.ociService.GetNetworkLoadBalancerClient(user)
-	if err == nil {
-		nlbID := ""
-		if hasBinding && binding.NlbID != "" {
-			nlbID = binding.NlbID
-		} else {
-			// 查找该实例的旧受管 NLB
-			listResp, err := nlbClient.ListNetworkLoadBalancers(ctx, networkloadbalancer.ListNetworkLoadBalancersRequest{
-				CompartmentId:  instance.CompartmentId,
-				LifecycleState: networkloadbalancer.ListNetworkLoadBalancersLifecycleStateActive,
-			})
-			if err == nil && listResp.NetworkLoadBalancerCollection.Items != nil {
-				for _, n := range listResp.NetworkLoadBalancerCollection.Items {
-					if isManagedNlbForInstance(n.FreeformTags, req.InstanceID) {
-						nlbID = *n.Id
-						break
-					}
+	if err != nil {
+		return s.markBindingRepairRequired(&binding, hasBinding, fmt.Errorf("failed to get NLB client: %w", err))
+	}
+
+	nlbID := ""
+	if hasBinding && binding.NlbID != "" {
+		nlbID = binding.NlbID
+	} else {
+		// 查找该实例的旧受管 NLB
+		listResp, listErr := nlbClient.ListNetworkLoadBalancers(ctx, networkloadbalancer.ListNetworkLoadBalancersRequest{
+			CompartmentId:  instance.CompartmentId,
+			LifecycleState: networkloadbalancer.ListNetworkLoadBalancersLifecycleStateActive,
+		})
+		if listErr == nil && listResp.NetworkLoadBalancerCollection.Items != nil {
+			for _, n := range listResp.NetworkLoadBalancerCollection.Items {
+				if isManagedNlbForInstance(n.FreeformTags, req.InstanceID) {
+					nlbID = *n.Id
+					break
 				}
 			}
 		}
+	}
 
-		if nlbID != "" {
-			// 如果是共享模式，删除本实例专属的 Listener 和 BackendSet
-			if hasBinding && binding.Mode == ModeSharedPorts {
-				var endpoints []models.Bandwidth500Endpoint
-				_ = json.Unmarshal([]byte(binding.TargetEndpoints), &endpoints)
-				instHash := shortInstanceHash(req.InstanceID)
+	if nlbID != "" {
+		// 删除本实例专属的 Listener 与 BackendSet；work request 失败必须保留 repair-required
+		if err := s.removeInstanceEndpoints(ctx, nlbClient, nlbID, req.InstanceID); err != nil {
+			return s.markBindingRepairRequired(&binding, hasBinding, fmt.Errorf("failed to remove NLB endpoints: %w", err))
+		}
 
-				for _, ep := range endpoints {
-					lsName := fmt.Sprintf("ls_%s_%s_%d", instHash, strings.ToLower(ep.Protocol), ep.ListenPort)
-					bsName := fmt.Sprintf("bs_%s_%s_%d", instHash, strings.ToLower(ep.Protocol), ep.ListenPort)
-
-					// 必须先删 Listener，再删 BackendSet
-					lsResp, err := nlbClient.DeleteListener(ctx, networkloadbalancer.DeleteListenerRequest{
-						NetworkLoadBalancerId: &nlbID,
-						ListenerName:          &lsName,
-					})
-					if err == nil {
-						_ = s.waitForWorkRequest(ctx, nlbClient, lsResp.OpcWorkRequestId)
-					}
-
-					bsResp, err := nlbClient.DeleteBackendSet(ctx, networkloadbalancer.DeleteBackendSetRequest{
-						NetworkLoadBalancerId: &nlbID,
-						BackendSetName:        &bsName,
-					})
-					if err == nil {
-						_ = s.waitForWorkRequest(ctx, nlbClient, bsResp.OpcWorkRequestId)
-					}
-				}
-			}
-
-			// 如果允许清理 NLB (!retainNlb)，必须检查是否为该实例独占，且无其他实例引用！
-			if !retainNlb {
-				var otherBindingsCount int64
-				database.GetDB().Model(&models.Bandwidth500Binding{}).
-					Where("nlb_id = ? AND instance_id != ? AND status = ?", nlbID, req.InstanceID, StatusEnabled).
-					Count(&otherBindingsCount)
-
-				if otherBindingsCount == 0 {
-					// 确认 NLB 详细配置中无未知监听器
-					nlbDetail, err := nlbClient.GetNetworkLoadBalancer(ctx, networkloadbalancer.GetNetworkLoadBalancerRequest{
-						NetworkLoadBalancerId: &nlbID,
-					})
-					if err == nil {
-						canDelete := true
-						for _, l := range nlbDetail.Listeners {
-							// 共享模式若仍有其他监听器则不删
-							if l.Name != nil && !strings.Contains(*l.Name, shortInstanceHash(req.InstanceID)) {
-								canDelete = false
-								break
-							}
-						}
-						if canDelete {
-							_, _ = nlbClient.DeleteNetworkLoadBalancer(ctx, networkloadbalancer.DeleteNetworkLoadBalancerRequest{
-								NetworkLoadBalancerId: &nlbID,
-							})
-							s.deletePoolRecord(nlbID)
-						}
-					}
-				}
+		// 如果允许清理 NLB (!retainNlb)，仅在无其它实例引用且无外部监听器时删除
+		if !retainNlb {
+			if err := s.deleteNlbIfUnused(ctx, nlbClient, nlbID, req.InstanceID, true); err != nil {
+				log.Printf("Warning: failed to delete unused NLB %s for instance %s: %v", nlbID, req.InstanceID, err)
 			}
 		}
 	}
@@ -1578,6 +1878,52 @@ func (s *Bandwidth500Service) Disable500MbpsOrchestrated(ctx context.Context, us
 	return nil
 }
 
+// resolveRestoreRouteTableID 计算关闭时应恢复的 VNIC 路由表 ID：
+// 优先使用开启前的快照；快照缺失（历史绑定）时重新读 VNIC 再读子网，回落到子网路由表。
+// 绝不允许返回空字符串——向 OCI 传空 routeTableId 会清空 VNIC 级路由。
+func (s *Bandwidth500Service) resolveRestoreRouteTableID(ctx context.Context, vnClient core.VirtualNetworkClient, vnic *core.Vnic, snapshotRtID *string) (string, error) {
+	if snapshotRtID != nil && strings.TrimSpace(*snapshotRtID) != "" {
+		return *snapshotRtID, nil
+	}
+	if vnic == nil || vnic.Id == nil || *vnic.Id == "" {
+		return "", fmt.Errorf("缺少 VNIC 信息，无法确定可恢复的路由表")
+	}
+
+	freshVnic := vnic
+	if vnicResp, err := vnClient.GetVnic(ctx, core.GetVnicRequest{VnicId: vnic.Id}); err == nil {
+		freshVnic = &vnicResp.Vnic
+	} else {
+		log.Printf("resolveRestoreRouteTableID: 读取 VNIC %s 失败，使用已有信息: %v", *vnic.Id, err)
+	}
+	if freshVnic.SubnetId == nil || *freshVnic.SubnetId == "" {
+		return "", fmt.Errorf("VNIC %s 未关联子网，无法确定可恢复的路由表", derefString(freshVnic.Id))
+	}
+
+	subnetResp, err := vnClient.GetSubnet(ctx, core.GetSubnetRequest{SubnetId: freshVnic.SubnetId})
+	if err != nil {
+		return "", fmt.Errorf("failed to get subnet %s: %w", *freshVnic.SubnetId, ClassifyOCIError(err))
+	}
+	if subnetResp.RouteTableId == nil || *subnetResp.RouteTableId == "" {
+		return "", fmt.Errorf("子网 %s 未返回路由表，禁止用空值覆盖 VNIC 路由", *freshVnic.SubnetId)
+	}
+	return *subnetResp.RouteTableId, nil
+}
+
+// markBindingRepairRequired 记录失败原因并保留绑定（不置 disabled），让状态页可见并允许重试。
+func (s *Bandwidth500Service) markBindingRepairRequired(binding *models.Bandwidth500Binding, hasBinding bool, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	classified := ClassifyOCIError(cause)
+	if hasBinding && binding != nil && binding.ID != "" {
+		binding.Status = StatusRepairRequired
+		binding.LastError = classified.Error()
+		binding.ObservedHealth = "unhealthy"
+		_ = database.GetDB().Save(binding).Error
+	}
+	return cause
+}
+
 // MigrateLegacyRequest 原地迁移旧独享 NLB 为共享模式请求
 type MigrateLegacyRequest struct {
 	InstanceID string                        `json:"instanceId"`
@@ -1610,9 +1956,7 @@ func (s *Bandwidth500Service) MigrateLegacyNlbToShared(ctx context.Context, user
 }
 
 func (s *Bandwidth500Service) migrateLegacyNlbToSharedLocked(ctx context.Context, user *models.OciUser, req MigrateLegacyRequest) error {
-	if req.SSHPort <= 0 {
-		req.SSHPort = 22
-	}
+	req.SSHPort = normalizeBandwidth500SSHPort(req.SSHPort)
 
 	instance, err := s.ociService.GetInstanceById(user, req.InstanceID)
 	if err != nil {
@@ -1662,6 +2006,10 @@ func (s *Bandwidth500Service) migrateLegacyNlbToSharedLocked(ctx context.Context
 	}
 
 	nlbID := *targetNlb.Id
+	// 迁移前必须校验目标 NLB 的 VCN 与请求实例 VCN 一致，避免跨 VCN 后端指向不可达
+	if _, err := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, nlbID, vcnID); err != nil {
+		return fmt.Errorf("迁移目标 NLB 校验失败: %w", err)
+	}
 	if len(req.Mappings) == 0 {
 		req.Mappings = []models.Bandwidth500Endpoint{
 			{
@@ -1679,25 +2027,35 @@ func (s *Bandwidth500Service) migrateLegacyNlbToSharedLocked(ctx context.Context
 		return fmt.Errorf("failed to add shared endpoints: %w", err)
 	}
 
-	// 2. 移除旧的通配 listener1 与 backend1（若存在）
+	// 2. 移除旧的通配 listener1 与 backend1（若存在）；work request 失败必须中止，否则共享池端口会被通配监听器抢占
 	delLsResp, err := nlbClient.DeleteListener(ctx, networkloadbalancer.DeleteListenerRequest{
 		NetworkLoadBalancerId: &nlbID,
 		ListenerName:          stringPtr("listener1"),
 	})
+	if err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("failed to delete legacy listener listener1: %w", err)
+	}
 	if err == nil {
-		_ = s.waitForWorkRequest(ctx, nlbClient, delLsResp.OpcWorkRequestId)
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, delLsResp.OpcWorkRequestId); waitErr != nil {
+			return fmt.Errorf("legacy listener listener1 删除未成功: %w", waitErr)
+		}
 	}
 
 	delBsResp, err := nlbClient.DeleteBackendSet(ctx, networkloadbalancer.DeleteBackendSetRequest{
 		NetworkLoadBalancerId: &nlbID,
 		BackendSetName:        stringPtr("backend1"),
 	})
+	if err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("failed to delete legacy backend set backend1: %w", err)
+	}
 	if err == nil {
-		_ = s.waitForWorkRequest(ctx, nlbClient, delBsResp.OpcWorkRequestId)
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, delBsResp.OpcWorkRequestId); waitErr != nil {
+			return fmt.Errorf("legacy backend set backend1 删除未成功: %w", waitErr)
+		}
 	}
 
 	// 3. 更新 NLB 标签为共享池受管标签
-	poolID := fmt.Sprintf("pool-%s", vcnID[:min(8, len(vcnID))])
+	poolID := s.poolIDForVcn(vcnID)
 	sharedTags := map[string]string{
 		tagManagedKey: tagManagedVal,
 		tagFeatureKey: tagFeatureVal,
@@ -1728,6 +2086,7 @@ func (s *Bandwidth500Service) migrateLegacyNlbToSharedLocked(ctx context.Context
 	binding.Region = user.OciRegion
 	binding.VcnID = vcnID
 	binding.Mode = ModeSharedPorts
+	binding.SSHPort = req.SSHPort
 	binding.VnicID = *vnic.Id
 	binding.PrivateIP = privateIP
 	binding.NlbID = nlbID
@@ -1744,16 +2103,30 @@ func (s *Bandwidth500Service) migrateLegacyNlbToSharedLocked(ctx context.Context
 	return nil
 }
 
-// Reset500MbpsStatus 清除实例的 500Mbps 异常状态或失败记录
+// Reset500MbpsStatus 清除实例的 500Mbps 异常状态或失败记录。
+// 实例已不存在（已终止/404）时允许直接释放，避免绑定永远卡在 enabled/enabling。
 func (s *Bandwidth500Service) Reset500MbpsStatus(ctx context.Context, user *models.OciUser, instanceID string) error {
 	var binding models.Bandwidth500Binding
 	if err := database.GetDB().Where("instance_id = ?", instanceID).First(&binding).Error; err != nil {
 		return nil // 无记录，无需重置
 	}
 
-	// 如果正在开启或迁移中，不允许直接重置
-	if binding.Status == StatusEnabling || binding.Status == StatusDisabling || binding.Status == StatusMigrating {
-		return fmt.Errorf("当前操作正在进行中 (%s)，请稍后再试", binding.Status)
+	// 仅当实例仍存在时才做状态约束；实例已消失时任何残留绑定都应可释放
+	if s.instanceGone(user, instanceID) {
+		// 实例已不存在：走统一清理（删监听器/后端、独享 NLB 无成员时删除、释放绑定），失败仅记录，不阻断释放
+		if cleanupErr := s.CleanupForInstance(ctx, user, instanceID); cleanupErr != nil {
+			log.Printf("Reset500MbpsStatus: 实例 %s 已不存在，云上资源清理未完成: %v", instanceID, cleanupErr)
+		}
+		return nil
+	}
+
+	// 如果正在开启或迁移中，允许在同一租约窗口内拒绝重复操作；
+	// 超过租约的中间状态视为进程中断残留，允许继续重置，避免永久卡死。
+	if isBandwidth500InProgress(binding.Status) {
+		if !isBandwidth500BindingStale(&binding, time.Now()) {
+			return fmt.Errorf("当前操作正在进行中 (%s)，请稍后再试", binding.Status)
+		}
+		log.Printf("Reset500MbpsStatus: 实例 %s 的 %s 状态已超过 %s，视为中断残留，继续重置", instanceID, binding.Status, bandwidth500StaleAfter)
 	}
 
 	// 如果处于已正常启用状态，提示通过关闭流程处理
@@ -1765,8 +2138,83 @@ func (s *Bandwidth500Service) Reset500MbpsStatus(ctx context.Context, user *mode
 	if err := database.GetDB().Delete(&binding).Error; err != nil {
 		return fmt.Errorf("failed to reset binding: %w", err)
 	}
+	s.releasePoolNlb(binding.NlbID)
 
 	return nil
+}
+
+// instanceGone 判断实例是否已不存在（404）。无法判定时返回 false，保持保守行为。
+func (s *Bandwidth500Service) instanceGone(user *models.OciUser, instanceID string) bool {
+	if s.ociService == nil || user == nil || instanceID == "" {
+		return false
+	}
+	if _, err := s.ociService.GetInstanceById(user, instanceID); err != nil {
+		return isNotFoundError(err)
+	}
+	return false
+}
+
+// CleanupForInstance 实例终止后的 500Mbps 绑定清理：
+// 删除实例专属 Listener/BackendSet，独享 NLB 在无其它成员时删除，云端清理成功后才移除本地绑定并释放池成员。
+// 实例已不存在（404）也能执行；云上清理失败会保留绑定并标记 repair-required，返回错误供调用方记录/重试。
+func (s *Bandwidth500Service) CleanupForInstance(ctx context.Context, user *models.OciUser, instanceID string) error {
+	if user == nil || instanceID == "" {
+		return nil
+	}
+
+	var binding models.Bandwidth500Binding
+	if err := database.GetDB().Where("instance_id = ?", instanceID).First(&binding).Error; err != nil {
+		return nil // 没有 500Mbps 绑定，无需清理
+	}
+
+	var errs []error
+	nlbID := binding.NlbID
+
+	if nlbID != "" {
+		if s.ociService == nil {
+			errs = append(errs, fmt.Errorf("OCI service 未初始化，跳过 NLB 清理"))
+		} else if nlbClient, err := s.ociService.GetNetworkLoadBalancerClient(user); err != nil {
+			errs = append(errs, fmt.Errorf("failed to get NLB client: %w", err))
+		} else {
+			if err := s.removeInstanceEndpoints(ctx, nlbClient, nlbID, instanceID); err != nil {
+				errs = append(errs, err)
+			}
+			// 共享池 NLB 不随实例终止删除，仅释放成员
+			if binding.Mode != ModeSharedPorts {
+				if err := s.deleteNlbIfUnused(ctx, nlbClient, nlbID, instanceID, false); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+
+	// 云端清理未全部成功时保留本地绑定并标记 repair-required：
+	// 共享 NLB 上可能仍残留 listener/backendset，删除记录会让后续无法自动清理。
+	// 实例已不存在（404）的错误已由 removeInstanceEndpoints/deleteNlbIfUnused 容忍。
+	if len(errs) > 0 {
+		return s.markBindingRepairRequired(&binding, true, errors.Join(errs...))
+	}
+
+	// 只有云端清理成功后才删除本地绑定并释放池成员。
+	if err := database.GetDB().Delete(&binding).Error; err != nil {
+		return fmt.Errorf("failed to delete binding: %w", err)
+	}
+	s.releasePoolNlb(nlbID)
+
+	return nil
+}
+
+// CleanupBandwidth500ForUser 供控制器在实例终止成功后调用：按用户加载并清理该实例的 500Mbps 绑定。
+// 定义在此文件是为了把 500Mbps 清理逻辑收拢在带宽模块内（实例服务无需感知 NLB/池细节）。
+func (s *InstanceService) CleanupBandwidth500ForUser(ctx context.Context, userID, instanceID string) error {
+	var user models.OciUser
+	if err := database.GetDB().Where("id = ?", userID).First(&user).Error; err != nil {
+		return fmt.Errorf("user not found: %w", err)
+	}
+	if s.ociService == nil {
+		return nil
+	}
+	return GetBandwidth500Service(s.ociService).CleanupForInstance(ctx, &user, instanceID)
 }
 
 // 辅助方法

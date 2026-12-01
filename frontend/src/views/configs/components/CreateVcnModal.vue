@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { Loader2, Network } from '@lucide/vue'
 import { vcnApi } from '@/api'
 import { toast } from '@/composables/useToast'
@@ -39,6 +39,25 @@ watch(
 )
 
 const close = () => emit('update:open', false)
+
+const parseIpv4CidrPrefix = (cidr: string): number | null => {
+  const match = cidr.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/)
+  if (!match) return null
+  const octets = match.slice(1, 5).map(Number)
+  const prefix = Number(match[5])
+  if (octets.some(octet => octet > 255) || prefix < 0 || prefix > 32) return null
+  return prefix
+}
+
+// 后端会从 VCN 网段自动切出首个可用 /24 作为公有子网；这里仅按输入推导展示，不做真实分配。
+const subnetHint = computed(() => {
+  const cidr = form.cidrBlock.trim()
+  if (!cidr) return '将自动从 VCN 网段切出公有子网'
+  const prefix = parseIpv4CidrPrefix(cidr)
+  if (prefix === 24) return `VCN 网段 ${cidr}（/24，子网与 VCN 同段）`
+  if (prefix !== null && prefix >= 16 && prefix < 24) return `VCN 网段 ${cidr}，将自动切出首个可用 /24 作为公有子网`
+  return `VCN 网段 ${cidr}`
+})
 
 const submit = async () => {
   if (!form.displayName.trim()) {
@@ -84,7 +103,7 @@ const submit = async () => {
       <div>
         <label class="block text-sm font-medium mb-2">CIDR 地址块</label>
         <Input v-model="form.cidrBlock" placeholder="10.0.0.0/16" class="font-mono" />
-        <p class="text-xs text-muted-foreground mt-2">用于VCN及配套公有子网，默认 10.0.0.0/16</p>
+        <p class="text-xs text-muted-foreground mt-2">用于 VCN 网段，配套公有子网会自动从中切分，默认 10.0.0.0/16</p>
       </div>
 
       <div class="flex items-center justify-between rounded-lg border border-border p-4">
@@ -99,7 +118,7 @@ const submit = async () => {
         <p>将同时创建:</p>
         <p>- Internet 网关 {{ form.displayName || 'oci-panel-vcn' }}-igw</p>
         <p>- 默认路由 0.0.0.0/0 与 ::/0 指向该网关</p>
-        <p>- 公有子网 {{ form.displayName || 'oci-panel-vcn' }}-subnet（{{ form.cidrBlock || '10.0.0.0/16' }}）</p>
+        <p>- 公有子网 {{ form.displayName || 'oci-panel-vcn' }}-subnet：{{ subnetHint }}</p>
         <p v-if="form.isIpv6Enabled">- 子网自动分配 IPv6 /64 前缀</p>
         <p>- 安全列表入站放行所有协议（含 UDP/ICMP）与全部端口{{ form.isIpv6Enabled ? '，含 IPv6' : '' }}</p>
       </div>

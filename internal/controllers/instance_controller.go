@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -18,27 +19,6 @@ type InstanceController struct {
 
 func NewInstanceController(instanceService *services.InstanceService, wsService *services.WebSocketService) *InstanceController {
 	return &InstanceController{instanceService: instanceService, wsService: wsService}
-}
-
-type ListInstancesRequest struct {
-	UserId        string `json:"userId" binding:"required"`
-	CompartmentId string `json:"compartmentId" binding:"required"`
-}
-
-func (ic *InstanceController) ListInstances(c *gin.Context) {
-	var req ListInstancesRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
-		return
-	}
-
-	instances, err := ic.instanceService.ListInstances(req.UserId, req.CompartmentId)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
-		return
-	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(instances, "获取实例列表成功"))
 }
 
 type InstanceActionRequest struct {
@@ -103,7 +83,15 @@ func (ic *InstanceController) TerminateInstance(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, models.SuccessResponse(nil, "实例删除成功"))
+	// 实例终止成功后立即清理 500Mbps 绑定与 NLB 资源：
+	// 失败只记录日志并在响应中提示，不回滚已提交的终止结果；本地绑定总会被释放，不会永久卡住。
+	message := "实例删除成功"
+	if err := ic.instanceService.CleanupBandwidth500ForUser(context.Background(), req.UserId, req.InstanceId); err != nil {
+		log.Printf("TerminateInstance: 500Mbps 资源清理未完成 instance=%s: %v", req.InstanceId, err)
+		message = fmt.Sprintf("实例删除成功，但 500Mbps 资源清理未完成：%v（本地绑定已释放，可在配置页重试清理）", err)
+	}
+
+	c.JSON(http.StatusOK, models.SuccessResponse(nil, message))
 }
 
 type UpdateInstanceNameRequest struct {
@@ -526,38 +514,4 @@ func (ic *InstanceController) Reset500Mbps(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "500Mbps 异常状态已清除"))
-}
-
-// Check500MbpsSupport 检查实例是否支持500Mbps功能
-// 仅 VM.Standard.E2.1.Micro (AMD) 实例支持此功能
-type Check500MbpsSupportRequest struct {
-	UserId     string `json:"userId" binding:"required"`
-	InstanceId string `json:"instanceId" binding:"required"`
-}
-
-func (ic *InstanceController) Check500MbpsSupport(c *gin.Context) {
-	var req Check500MbpsSupportRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
-		return
-	}
-
-	supported, shape, err := ic.instanceService.Check500MbpsSupport(req.UserId, req.InstanceId)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
-		return
-	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(map[string]interface{}{
-		"supported": supported,
-		"shape":     shape,
-		"message":   getShapeSupportMessage(supported),
-	}, "检查完成"))
-}
-
-func getShapeSupportMessage(supported bool) string {
-	if supported {
-		return "此实例支持一键开启/关闭下行500Mbps功能"
-	}
-	return "此实例不支持500Mbps功能，仅 VM.Standard.E2.1.Micro 实例支持此功能"
 }

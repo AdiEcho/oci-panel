@@ -313,7 +313,10 @@ const batchCreateInstance = async () => {
     return
   }
   selectedPresetId.value = ''
+  // 每次打开重置预设相关字段，避免上一次预设的 VPU / 镜像残留导致批量任务静默沿用旧值
   instanceForm.value.shape = ''
+  instanceForm.value.bootVolumeVpu = 10
+  instanceForm.value.imageId = ''
   await Promise.all([loadSSHKeys(), loadPresets()])
   showBatchCreateModal.value = true
 }
@@ -339,9 +342,11 @@ const submitBatchInstanceTask = async () => {
           ocpus: instanceForm.value.ocpus,
           memory: instanceForm.value.memory,
           disk: instanceForm.value.disk,
+          bootVolumeVpu: instanceForm.value.bootVolumeVpu,
           architecture: instanceForm.value.architecture,
           shape: instanceForm.value.shape || undefined,
           operationSystem: instanceForm.value.operationSystem,
+          imageId: instanceForm.value.imageId || undefined,
           sshKeyId: instanceForm.value.sshKeyId,
           interval: instanceForm.value.interval || 60,
           enableIpv6: instanceForm.value.enableIpv6
@@ -679,10 +684,21 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
             <Input v-model.number="instanceForm.memory" type="number" step="0.1" min="0.1" required />
           </div>
         </div>
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-3 gap-4">
           <div>
             <label class="block text-sm font-medium mb-2">磁盘(GB)</label>
             <Input v-model.number="instanceForm.disk" type="number" min="50" required />
+          </div>
+          <div>
+            <label class="block text-sm font-medium mb-2">VPU/GB</label>
+            <select
+              v-model.number="instanceForm.bootVolumeVpu"
+              class="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
+            >
+              <option v-for="vpu in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]" :key="vpu" :value="vpu">
+                {{ vpu }}
+              </option>
+            </select>
           </div>
           <div>
             <label class="block text-sm font-medium mb-2">架构</label>
@@ -699,6 +715,12 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
         <p v-if="instanceForm.shape" class="text-xs text-muted-foreground">
           规格:
           <span class="font-mono">{{ instanceForm.shape }}</span>
+        </p>
+        <p class="text-xs text-muted-foreground">
+          系统镜像:
+          <span v-if="instanceForm.imageId" class="font-mono">已由预设指定</span>
+          <span v-else>未指定（后端按所选操作系统选择最新镜像）</span>
+          <span class="text-muted-foreground">（需指定镜像请先选择预设）</span>
         </p>
         <div>
           <label class="block text-sm font-medium mb-2">操作系统</label>

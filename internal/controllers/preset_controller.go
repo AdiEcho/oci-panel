@@ -193,45 +193,6 @@ func (pc *PresetController) ListPresets(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(list, "success"))
 }
 
-func (pc *PresetController) GetPreset(c *gin.Context) {
-	id := c.Query("id")
-	if id == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "缺少ID参数"))
-		return
-	}
-
-	var preset models.InstancePreset
-	if err := database.GetDB().First(&preset, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse(404, "预设不存在"))
-		return
-	}
-
-	var sshKeyName string
-	var key models.SSHKey
-	if database.GetDB().First(&key, "id = ?", preset.SSHKeyID).Error == nil {
-		sshKeyName = key.Name
-	}
-
-	resp := models.InstancePresetResponse{
-		ID:              preset.ID,
-		Name:            preset.Name,
-		Ocpus:           preset.Ocpus,
-		Memory:          preset.Memory,
-		Disk:            preset.Disk,
-		BootVolumeVpu:   preset.BootVolumeVpu,
-		Architecture:    preset.Architecture,
-		Shape:           preset.Shape,
-		OperationSystem: preset.OperationSystem,
-		ImageID:         preset.ImageID,
-		SSHKeyID:        preset.SSHKeyID,
-		SSHKeyName:      sshKeyName,
-		Description:     preset.Description,
-		CreateTime:      preset.CreateTime.Format("2006-01-02 15:04:05"),
-	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(resp, "success"))
-}
-
 // defaultShapeForArchitecture 为旧预设/未选择规格的请求提供向后兼容的默认规格。
 func defaultShapeForArchitecture(architecture string) string {
 	if architecture == "AMD" {

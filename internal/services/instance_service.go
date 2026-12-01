@@ -17,33 +17,6 @@ func NewInstanceService(ociService *OCIService) *InstanceService {
 	return &InstanceService{ociService: ociService}
 }
 
-func (s *InstanceService) ListInstances(userId string, compartmentId string) ([]models.InstanceInfo, error) {
-	var user models.OciUser
-	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
-		return nil, fmt.Errorf("user not found: %w", err)
-	}
-
-	instances, err := s.ociService.ListInstances(context.Background(), &user, compartmentId)
-	if err != nil {
-		return nil, err
-	}
-
-	var result []models.InstanceInfo
-	for _, inst := range instances {
-		info := models.InstanceInfo{
-			ID:                 *inst.Id,
-			DisplayName:        *inst.DisplayName,
-			State:              string(inst.LifecycleState),
-			AvailabilityDomain: *inst.AvailabilityDomain,
-			Shape:              *inst.Shape,
-			CreateTime:         inst.TimeCreated.Format("2006-01-02 15:04:05"),
-		}
-		result = append(result, info)
-	}
-
-	return result, nil
-}
-
 func (s *InstanceService) StartInstance(userId string, instanceId string) error {
 	var user models.OciUser
 	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
@@ -251,16 +224,6 @@ func (s *InstanceService) AutoRescue(userId string, instanceId string, instanceN
 	return s.ociService.AutoRescue(&user, params, progressChan)
 }
 
-// Enable500Mbps 一键开启下行500Mbps
-func (s *InstanceService) Enable500Mbps(userId string, instanceId string, sshPort int) (string, error) {
-	var user models.OciUser
-	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
-		return "", fmt.Errorf("user not found: %w", err)
-	}
-
-	return s.ociService.Enable500Mbps(&user, instanceId, sshPort)
-}
-
 // Enable500MbpsWithOptions 携带完整选项开启 500Mbps（支持共享模式与端口映射）
 func (s *InstanceService) Enable500MbpsWithOptions(userId string, req EnableRequest) (string, error) {
 	var user models.OciUser
@@ -270,16 +233,6 @@ func (s *InstanceService) Enable500MbpsWithOptions(userId string, req EnableRequ
 
 	bwService := GetBandwidth500Service(s.ociService)
 	return bwService.Enable500MbpsOrchestrated(context.Background(), &user, req)
-}
-
-// Disable500Mbps 关闭下行500Mbps
-func (s *InstanceService) Disable500Mbps(userId string, instanceId string, retainNatGw, retainNlb bool) error {
-	var user models.OciUser
-	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
-		return fmt.Errorf("user not found: %w", err)
-	}
-
-	return s.ociService.Disable500Mbps(&user, instanceId, retainNatGw, retainNlb)
 }
 
 // Disable500MbpsWithOptions 携带完整选项关闭 500Mbps
@@ -341,15 +294,4 @@ func (s *InstanceService) Reset500MbpsStatus(userId string, instanceId string) e
 func (s *InstanceService) DecorateInstancesWith500Mbps(user *models.OciUser, instances []models.InstanceInfo) []models.InstanceInfo {
 	bwService := GetBandwidth500Service(s.ociService)
 	return bwService.DecorateInstances(context.Background(), user, instances)
-}
-
-// Check500MbpsSupport 检查实例是否支持500Mbps功能
-// 仅 VM.Standard.E2.1.Micro (AMD) 实例支持此功能
-func (s *InstanceService) Check500MbpsSupport(userId string, instanceId string) (bool, string, error) {
-	var user models.OciUser
-	if err := database.GetDB().Where("id = ?", userId).First(&user).Error; err != nil {
-		return false, "", fmt.Errorf("user not found: %w", err)
-	}
-
-	return s.ociService.Check500MbpsSupport(&user, instanceId)
 }

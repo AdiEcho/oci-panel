@@ -207,17 +207,39 @@ export interface TrafficData {
   outbound: string[]
 }
 
-/** VCN 安全列表（入/出站规则，字段由后端定义，保持宽松）。 */
+/** 安全规则（字段对齐后端 models.SecurityRule）。 */
+export interface SecurityRule {
+  isStateless?: boolean
+  /** 协议号：6=TCP, 17=UDP, 1=ICMP, all=所有协议 */
+  protocol?: string
+  protocolName?: string
+  source?: string
+  destination?: string
+  portRangeMin?: number
+  portRangeMax?: number
+  icmpType?: number | null
+  icmpCode?: number | null
+  description?: string
+  /** @deprecated 旧版字段，仅作兼容回退使用，后端返回字段为 portRangeMin/portRangeMax */
+  portMin?: number
+  /** @deprecated 旧版字段，仅作兼容回退使用，后端返回字段为 portRangeMin/portRangeMax */
+  portMax?: number
+}
+
+/** VCN 安全列表（入/出站规则）。 */
 export interface SecurityListData {
-  ingressRules?: unknown[]
-  egressRules?: unknown[]
+  id?: string
+  displayName?: string
+  vcnId?: string
+  ingressRules?: SecurityRule[]
+  egressRules?: SecurityRule[]
   [key: string]: unknown
 }
 
-/** 添加安全规则入参。 */
+/** 添加安全规则入参（vcnId 必填，后端 binding 为 required）。 */
 export interface AddSecurityRuleReq {
   configId: string
-  vcnId?: string
+  vcnId: string
   isIngress: boolean
   protocol: string
   source?: string
@@ -225,6 +247,7 @@ export interface AddSecurityRuleReq {
   portMin?: number
   portMax?: number
   description?: string
+  isStateless?: boolean
 }
 
 /** 配置（账号）与其资源（实例/卷/VCN/租户/镜像/流量）相关接口。 */
@@ -282,7 +305,7 @@ export const ociApi = {
 export const vcnApi = {
   securityList: (req: { configId: string; vcnId: string }) => post<SecurityListData>('/oci/vcn/securityList', req),
   addSecurityRule: (req: AddSecurityRuleReq) => post('/oci/vcn/addSecurityRule', req),
-  releaseSecurityRules: (req: { configId: string; vcnId?: string }) => post('/oci/vcn/releaseSecurityRules', req),
+  releaseSecurityRules: (req: { configId: string; vcnId: string }) => post('/oci/vcn/releaseSecurityRules', req),
   delete: (req: { configId: string; vcnId?: string }) => post('/oci/vcn/delete', req),
   create: (req: { configId: string; displayName?: string; cidrBlock?: string; isIpv6Enabled?: boolean }) =>
     post<VCNInfo>('/oci/vcn/create', req)

@@ -183,28 +183,3 @@ func (kc *KeyController) DeleteKey(c *gin.Context) {
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "删除成功"))
 }
-
-func (kc *KeyController) GetKeyByID(c *gin.Context) {
-	id := c.Query("id")
-	if id == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "缺少ID参数"))
-		return
-	}
-
-	var key models.SSHKey
-	if err := database.GetDB().First(&key, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse(404, "密钥不存在"))
-		return
-	}
-
-	resp := models.SSHKeyResponse{
-		ID:         key.ID,
-		Name:       key.Name,
-		PublicKey:  key.PublicKey,
-		KeyType:    key.KeyType,
-		ConfigID:   key.ConfigID,
-		CreateTime: key.CreateTime.Format("2006-01-02 15:04:05"),
-	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(resp, ""))
-}

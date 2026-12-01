@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/adiecho/oci-panel/internal/models"
 	"github.com/oracle/oci-go-sdk/v65/core"
@@ -40,47 +39,9 @@ func isManagedNlbForInstance(freeformTags map[string]string, instanceID string) 
 	return freeformTags[nlbInstanceTagKey] == instanceID && instanceID != ""
 }
 
-// Check500MbpsSupport 检查实例是否支持500Mbps功能
-// 仅 VM.Standard.E2.1.Micro (AMD) 实例支持此功能
-func (s *OCIService) Check500MbpsSupport(user *models.OciUser, instanceID string) (bool, string, error) {
-	instance, err := s.GetInstanceById(user, instanceID)
-	if err != nil {
-		return false, "", fmt.Errorf("failed to get instance: %w", err)
-	}
-
-	shape := ""
-	if instance.Shape != nil {
-		shape = *instance.Shape
-	}
-	supported := strings.Contains(shape, "E2.1.Micro")
-	return supported, shape, nil
-}
-
-// Enable500Mbps 一键开启下行500Mbps（接入安全生命周期与编排引擎，支持独享与共享复用）
-func (s *OCIService) Enable500Mbps(user *models.OciUser, instanceID string, sshPort int) (string, error) {
-	bwService := GetBandwidth500Service(s)
-	ctx := context.Background()
-
-	return bwService.Enable500MbpsOrchestrated(ctx, user, EnableRequest{
-		InstanceID: instanceID,
-		Mode:       ModeDedicated, // 传统入口默认独享全端口，但幂等复用，不再强制删除旧 NLB
-		SSHPort:    sshPort,
-	})
-}
-
-// Disable500Mbps 关闭下行500Mbps（接入安全生命周期，杜绝高危清空整个 VCN 路由或删除共享 NAT 网关）
-func (s *OCIService) Disable500Mbps(user *models.OciUser, instanceID string, retainNatGw, retainNlb bool) error {
-	bwService := GetBandwidth500Service(s)
-	ctx := context.Background()
-
-	return bwService.Disable500MbpsOrchestrated(ctx, user, DisableRequest{
-		InstanceID:  instanceID,
-		RetainNatGw: &retainNatGw,
-		RetainNlb:   &retainNlb,
-	})
-}
-
-// ReleaseSecurityRules 放行安全规则（保留给管理员手动放行调用，500Mbps 自动流程不再调用，避免破坏用户安全列表）
+// ReleaseSecurityRules 放行安全规则：对 VCN 内每个安全列表「追加」缺失的 all 协议
+// 入站 0.0.0.0/0、::/0 与出站 0.0.0.0/0、::/0，绝不覆盖用户已有规则。
+// 保留给管理员手动放行调用，500Mbps 自动流程不再调用，避免破坏用户安全列表。
 func (s *OCIService) ReleaseSecurityRules(user *models.OciUser, vcnId string) error {
 	ctx := context.Background()
 
@@ -95,58 +56,26 @@ func (s *OCIService) ReleaseSecurityRules(user *models.OciUser, vcnId string) er
 		return fmt.Errorf("failed to get VCN: %w", err)
 	}
 
-	// 获取安全列表
-	secListResp, err := vnClient.ListSecurityLists(ctx, core.ListSecurityListsRequest{
-		CompartmentId: vcnResp.CompartmentId,
-		VcnId:         &vcnId,
+	// 全量分页：VCN 的安全列表可能超过一页，漏掉会导致放行不完整。
+	securityLists, err := paginate(func(page *string) ([]core.SecurityList, *string, error) {
+		resp, err := vnClient.ListSecurityLists(ctx, core.ListSecurityListsRequest{
+			CompartmentId: vcnResp.CompartmentId,
+			VcnId:         &vcnId,
+			Page:          page,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return resp.Items, resp.OpcNextPage, nil
 	})
 	if err != nil {
 		return fmt.Errorf("failed to list security lists: %w", err)
 	}
 
-	allProtocol := "all"
-	ipv4Cidr := "0.0.0.0/0"
-	ipv6Cidr := "::/0"
-	internalCidr := "10.0.0.0/16"
-
-	for _, secList := range secListResp.Items {
-		// 更新入站规则
-		ingressRules := []core.IngressSecurityRule{
-			{
-				Protocol: &allProtocol,
-				Source:   &ipv4Cidr,
-			},
-			{
-				Protocol: &allProtocol,
-				Source:   &ipv6Cidr,
-			},
-			{
-				Protocol: &allProtocol,
-				Source:   &internalCidr,
-			},
-		}
-
-		// 更新出站规则
-		egressRules := []core.EgressSecurityRule{
-			{
-				Protocol:    &allProtocol,
-				Destination: &ipv4Cidr,
-			},
-			{
-				Protocol:    &allProtocol,
-				Destination: &ipv6Cidr,
-			},
-		}
-
-		_, err = vnClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
-			SecurityListId: secList.Id,
-			UpdateSecurityListDetails: core.UpdateSecurityListDetails{
-				IngressSecurityRules: ingressRules,
-				EgressSecurityRules:  egressRules,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("failed to update security list: %w", err)
+	for i := range securityLists {
+		securityList := &securityLists[i]
+		if err := s.ensureSecurityListRulesForList(ctx, vnClient, securityList.Id, true, true); err != nil {
+			return fmt.Errorf("放行安全列表 %s 失败: %w", derefString(securityList.DisplayName), err)
 		}
 	}
 

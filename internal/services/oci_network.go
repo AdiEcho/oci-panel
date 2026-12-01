@@ -3,7 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
-	"net"
+	"log"
 	"time"
 
 	"github.com/adiecho/oci-panel/internal/models"
@@ -116,8 +116,9 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 	if cidrBlock == "" {
 		cidrBlock = "10.0.0.0/16"
 	}
-	if _, _, err := net.ParseCIDR(cidrBlock); err != nil {
-		return nil, fmt.Errorf("CIDR 格式不正确: %w", err)
+	cidrBlock, subnetCidr, err := planVcnSubnetCidrs(cidrBlock)
+	if err != nil {
+		return nil, err
 	}
 
 	displayName := params.DisplayName
@@ -133,6 +134,7 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 			DisplayName:   &displayName,
 			CidrBlock:     &cidrBlock,
 			IsIpv6Enabled: &isIpv6Enabled,
+			FreeformTags:  map[string]string{managedVcnTagKey: managedVcnTagValue},
 		},
 	})
 	if err != nil {
@@ -171,47 +173,48 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 	// 3. 默认路由表补 0.0.0.0/0（以及 IPv6 开启时的 ::/0）指向 Internet 网关
 	if vcn.DefaultRouteTableId != nil {
 		getRtResp, err := vnClient.GetRouteTable(ctx, core.GetRouteTableRequest{RtId: vcn.DefaultRouteTableId})
-		if err == nil {
-			hasIpv4Route, hasIpv6Route := false, false
-			for _, rule := range getRtResp.RouteRules {
-				if rule.Destination == nil {
-					continue
-				}
-				switch *rule.Destination {
-				case "0.0.0.0/0":
-					hasIpv4Route = true
-				case "::/0":
-					hasIpv6Route = true
-				}
+		if err != nil {
+			return nil, fmt.Errorf("获取路由表失败: %w", err)
+		}
+		hasIpv4Route, hasIpv6Route := false, false
+		for _, rule := range getRtResp.RouteRules {
+			if rule.Destination == nil {
+				continue
 			}
-			needsIpv6Route := isIpv6Enabled && !hasIpv6Route
-			if !hasIpv4Route || needsIpv6Route {
-				updatedRules := append([]core.RouteRule{}, getRtResp.RouteRules...)
-				if !hasIpv4Route {
-					destination := "0.0.0.0/0"
-					updatedRules = append(updatedRules, core.RouteRule{
-						Destination:     &destination,
-						DestinationType: core.RouteRuleDestinationTypeCidrBlock,
-						NetworkEntityId: internetGatewayId,
-					})
-				}
-				if needsIpv6Route {
-					destination := "::/0"
-					updatedRules = append(updatedRules, core.RouteRule{
-						Destination:     &destination,
-						DestinationType: core.RouteRuleDestinationTypeCidrBlock,
-						NetworkEntityId: internetGatewayId,
-					})
-				}
-				_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
-					RtId: vcn.DefaultRouteTableId,
-					UpdateRouteTableDetails: core.UpdateRouteTableDetails{
-						RouteRules: updatedRules,
-					},
+			switch *rule.Destination {
+			case "0.0.0.0/0":
+				hasIpv4Route = true
+			case "::/0":
+				hasIpv6Route = true
+			}
+		}
+		needsIpv6Route := isIpv6Enabled && !hasIpv6Route
+		if !hasIpv4Route || needsIpv6Route {
+			updatedRules := append([]core.RouteRule{}, getRtResp.RouteRules...)
+			if !hasIpv4Route {
+				destination := "0.0.0.0/0"
+				updatedRules = append(updatedRules, core.RouteRule{
+					Destination:     &destination,
+					DestinationType: core.RouteRuleDestinationTypeCidrBlock,
+					NetworkEntityId: internetGatewayId,
 				})
-				if err != nil {
-					return nil, fmt.Errorf("更新路由表失败: %w", err)
-				}
+			}
+			if needsIpv6Route {
+				destination := "::/0"
+				updatedRules = append(updatedRules, core.RouteRule{
+					Destination:     &destination,
+					DestinationType: core.RouteRuleDestinationTypeCidrBlock,
+					NetworkEntityId: internetGatewayId,
+				})
+			}
+			_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
+				RtId: vcn.DefaultRouteTableId,
+				UpdateRouteTableDetails: core.UpdateRouteTableDetails{
+					RouteRules: updatedRules,
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("更新路由表失败: %w", err)
 			}
 		}
 	}
@@ -223,7 +226,7 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 		CompartmentId:          &compartmentId,
 		VcnId:                  vcn.Id,
 		DisplayName:            &subnetName,
-		CidrBlock:              &cidrBlock,
+		CidrBlock:              &subnetCidr,
 		RouteTableId:           vcn.DefaultRouteTableId,
 		ProhibitPublicIpOnVnic: &prohibitPublicIp,
 	}
@@ -260,7 +263,7 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 			{
 				ID:            *subnetResp.Subnet.Id,
 				DisplayName:   subnetName,
-				CIDRBlock:     cidrBlock,
+				CIDRBlock:     subnetCidr,
 				IPv6CIDRBlock: ipv6SubnetCidr,
 				State:         string(subnetResp.Subnet.LifecycleState),
 				IsPublic:      true,
@@ -277,119 +280,220 @@ func (s *OCIService) CreateVcnWithNetwork(ctx context.Context, user *models.OciU
 	return info, nil
 }
 
-// openIngressRules 入站放行所有协议（TCP/UDP/ICMP 等全部放行）。
-// 使用协议 all 而非 TCP 1-65535，确保 UDP 与 ICMP 不会被默认拦截。
-func openIngressRules(ipv6Enabled bool) []core.IngressSecurityRule {
-	allProtocol := "all"
-	ipv4Cidr := "0.0.0.0/0"
-	rules := []core.IngressSecurityRule{
-		{Protocol: &allProtocol, Source: &ipv4Cidr},
+// selectPrimaryPrivateIp 按 IsPrimary 选择主私有 IP，不能依赖 ListPrivateIps 的返回顺序。
+// 没有 IsPrimary 标记时退回第一个带 OCID 的条目。
+func selectPrimaryPrivateIp(items []core.PrivateIp) *core.PrivateIp {
+	var fallback *core.PrivateIp
+	for i := range items {
+		item := &items[i]
+		if item.Id == nil || *item.Id == "" {
+			continue
+		}
+		if item.IsPrimary != nil && *item.IsPrimary {
+			return item
+		}
+		if fallback == nil {
+			fallback = item
+		}
 	}
-	if ipv6Enabled {
-		ipv6Cidr := "::/0"
-		rules = append(rules, core.IngressSecurityRule{Protocol: &allProtocol, Source: &ipv6Cidr})
-	}
-	return rules
+	return fallback
 }
 
-// openEgressRules 出站放行所有协议，保持与 OCI 默认出站一致。
-func openEgressRules(ipv6Enabled bool) []core.EgressSecurityRule {
-	allProtocol := "all"
-	ipv4Cidr := "0.0.0.0/0"
-	rules := []core.EgressSecurityRule{
-		{Protocol: &allProtocol, Destination: &ipv4Cidr},
-	}
-	if ipv6Enabled {
-		ipv6Cidr := "::/0"
-		rules = append(rules, core.EgressSecurityRule{Protocol: &allProtocol, Destination: &ipv6Cidr})
-	}
-	return rules
+// privateIPLister 是列出 VNIC 私有 IP 的最小接口，便于直接测试公网 IP 更换流程。
+type privateIPLister interface {
+	ListPrivateIps(ctx context.Context, request core.ListPrivateIpsRequest) (core.ListPrivateIpsResponse, error)
 }
 
-// GetPrivateIpIdForVnic 获取VNIC的私有IP的OCID
+// subnetGetter 是读取子网的最小接口，供 compartment 解析使用。
+type subnetGetter interface {
+	GetSubnet(ctx context.Context, request core.GetSubnetRequest) (core.GetSubnetResponse, error)
+}
+
+// publicIPChangeClient 汇总更换公网 IP 所需的只读与写入接口。
+type publicIPChangeClient interface {
+	privateIPLister
+	subnetGetter
+	GetVnic(ctx context.Context, request core.GetVnicRequest) (core.GetVnicResponse, error)
+	GetPrivateIp(ctx context.Context, request core.GetPrivateIpRequest) (core.GetPrivateIpResponse, error)
+	GetPublicIpByIpAddress(ctx context.Context, request core.GetPublicIpByIpAddressRequest) (core.GetPublicIpByIpAddressResponse, error)
+	DeletePublicIp(ctx context.Context, request core.DeletePublicIpRequest) (core.DeletePublicIpResponse, error)
+	CreatePublicIp(ctx context.Context, request core.CreatePublicIpRequest) (core.CreatePublicIpResponse, error)
+}
+
+func getPrivateIpIdForVnic(ctx context.Context, client privateIPLister, vnicId string) (string, error) {
+	privateIps, err := paginate(func(page *string) ([]core.PrivateIp, *string, error) {
+		resp, err := client.ListPrivateIps(ctx, core.ListPrivateIpsRequest{
+			VnicId: &vnicId,
+			Page:   page,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return resp.Items, resp.OpcNextPage, nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to list private IPs: %w", err)
+	}
+
+	primary := selectPrimaryPrivateIp(privateIps)
+	if primary == nil {
+		return "", fmt.Errorf("no private IP found for VNIC: %s", vnicId)
+	}
+	return *primary.Id, nil
+}
+
+// GetPrivateIpIdForVnic 获取 VNIC 主私有 IP 的 OCID。
 func (s *OCIService) GetPrivateIpIdForVnic(ctx context.Context, user *models.OciUser, vnicId string) (string, error) {
 	vnClient, err := s.GetVirtualNetworkClient(user)
 	if err != nil {
 		return "", err
 	}
-
-	req := core.ListPrivateIpsRequest{
-		VnicId: &vnicId,
-	}
-
-	resp, err := vnClient.ListPrivateIps(ctx, req)
-	if err != nil {
-		return "", fmt.Errorf("failed to list private IPs: %w", err)
-	}
-
-	if len(resp.Items) == 0 {
-		return "", fmt.Errorf("no private IP found for VNIC: %s", vnicId)
-	}
-
-	return *resp.Items[0].Id, nil
+	return getPrivateIpIdForVnic(ctx, vnClient, vnicId)
 }
 
-// ChangePublicIP 更改实例公网IP（参考oci-helper实现）
+// resolvePrivateIpCompartment 返回私有 IP 所属 compartment：优先使用 PrivateIp.CompartmentId，
+// 缺失时回退其子网的 compartment。禁止使用租户根 compartment 创建公网 IP。
+func resolvePrivateIpCompartment(ctx context.Context, vnClient subnetGetter, privateIp *core.PrivateIp) (string, error) {
+	if privateIp.CompartmentId != nil && *privateIp.CompartmentId != "" {
+		return *privateIp.CompartmentId, nil
+	}
+	if privateIp.SubnetId != nil && *privateIp.SubnetId != "" {
+		subnetResp, err := vnClient.GetSubnet(ctx, core.GetSubnetRequest{SubnetId: privateIp.SubnetId})
+		if err != nil {
+			return "", fmt.Errorf("failed to get subnet for private IP: %w", err)
+		}
+		if subnetResp.CompartmentId != nil && *subnetResp.CompartmentId != "" {
+			return *subnetResp.CompartmentId, nil
+		}
+	}
+	return "", fmt.Errorf("cannot resolve compartment for private IP")
+}
+
+// publicIPCreateRetryDelay 是旧临时 IP 释放后重建新 IP 前的退避时间。
+// OCI 释放 ephemeral public IP 有可见性延迟，立即重试通常同一原因失败。
+var publicIPCreateRetryDelay = 3 * time.Second
+
+// ChangePublicIP 更改实例公网IP。
+// 只更换临时（Ephemeral）公网 IP；预留（Reserved）地址是用户资产，直接拒绝且不删除。
 func (s *OCIService) ChangePublicIP(ctx context.Context, user *models.OciUser, vnicId string) (string, error) {
 	vnClient, err := s.GetVirtualNetworkClient(user)
 	if err != nil {
 		return "", err
 	}
+	return s.changePublicIPWithClient(ctx, vnClient, vnicId)
+}
 
+// changePublicIPWithClient 先完成所有只读解析（compartment/旧 IP 属主），再删除旧 IP。
+// 任何解析失败都必须发生在删除之前，避免实例失去公网入口却无法补建。
+func (s *OCIService) changePublicIPWithClient(ctx context.Context, vnClient publicIPChangeClient, vnicId string) (string, error) {
 	// 获取当前VNIC信息
-	vnicReq := core.GetVnicRequest{VnicId: &vnicId}
-	vnicResp, err := vnClient.GetVnic(ctx, vnicReq)
+	vnicResp, err := vnClient.GetVnic(ctx, core.GetVnicRequest{VnicId: &vnicId})
 	if err != nil {
 		return "", fmt.Errorf("failed to get VNIC: %w", err)
 	}
 
-	// Step 1: 如果有现有公网IP，先删除
+	// Step 1: 先解析主私有 IP（不能取列表第一项，也不能用 IP 地址字符串代替 OCID）。
+	privateIpId, err := getPrivateIpIdForVnic(ctx, vnClient, vnicId)
+	if err != nil {
+		return "", fmt.Errorf("failed to get private IP ID: %w", err)
+	}
+	privateIpResp, err := vnClient.GetPrivateIp(ctx, core.GetPrivateIpRequest{PrivateIpId: &privateIpId})
+	if err != nil {
+		return "", fmt.Errorf("failed to get private IP: %w", err)
+	}
+
+	// Step 2: 确认现有公网 IP 属于可更换的临时地址，绝不删除用户预留地址。
+	var oldPublicIPID *string
+	oldPublicIPAddress := ""
 	if vnicResp.PublicIp != nil && *vnicResp.PublicIp != "" {
-		// 通过IP地址获取Public IP的OCID
-		getPublicIpReq := core.GetPublicIpByIpAddressRequest{
+		getPublicIpResp, err := vnClient.GetPublicIpByIpAddress(ctx, core.GetPublicIpByIpAddressRequest{
 			GetPublicIpByIpAddressDetails: core.GetPublicIpByIpAddressDetails{
 				IpAddress: vnicResp.PublicIp,
 			},
-		}
-		getPublicIpResp, err := vnClient.GetPublicIpByIpAddress(ctx, getPublicIpReq)
+		})
 		if err != nil {
 			return "", fmt.Errorf("failed to get public IP by address: %w", err)
 		}
+		if getPublicIpResp.Lifetime == core.PublicIpLifetimeReserved {
+			return "", fmt.Errorf("当前公网 IP %s 为预留(Reserved)地址，不能自动更换；请先在 OCI 控制台释放该预留 IP", *vnicResp.PublicIp)
+		}
+		if getPublicIpResp.Id == nil {
+			return "", fmt.Errorf("failed to get public IP OCID for %s", *vnicResp.PublicIp)
+		}
+		oldPublicIPID = getPublicIpResp.Id
+		oldPublicIPAddress = *vnicResp.PublicIp
+	}
 
-		// 删除现有公网IP
-		deleteReq := core.DeletePublicIpRequest{PublicIpId: getPublicIpResp.Id}
-		_, err = vnClient.DeletePublicIp(ctx, deleteReq)
-		if err != nil {
+	// Step 3: 公网 IP 的 compartment 必须来自私有 IP（缺失时回退子网）。
+	// 这是纯读操作，必须放在删除旧 IP 之前；解析失败时旧 IP 保持不动。
+	compartmentId, err := resolvePrivateIpCompartment(ctx, vnClient, &privateIpResp.PrivateIp)
+	if err != nil {
+		return "", fmt.Errorf("无法确定公网 IP 所属 compartment，旧公网 IP 未删除: %w", err)
+	}
+
+	// Step 4: 所有解析成功后才删除旧 IP。
+	if oldPublicIPID != nil {
+		if _, err := vnClient.DeletePublicIp(ctx, core.DeletePublicIpRequest{PublicIpId: oldPublicIPID}); err != nil {
 			return "", fmt.Errorf("failed to delete public IP: %w", err)
 		}
 	}
 
-	// Step 2: 获取VNIC的私有IP的OCID（这是关键，不能使用IP地址字符串）
-	privateIpId, err := s.GetPrivateIpIdForVnic(ctx, user, vnicId)
-	if err != nil {
-		return "", fmt.Errorf("failed to get private IP ID: %w", err)
-	}
-
-	// Step 3: 创建新的临时公网IP
+	// Step 5: 创建新的临时公网 IP；旧 IP 已释放，失败时退避后重建一次。
 	displayName := "publicIp"
-	createReq := core.CreatePublicIpRequest{
-		CreatePublicIpDetails: core.CreatePublicIpDetails{
-			CompartmentId: &user.OciTenantID,
-			Lifetime:      core.CreatePublicIpDetailsLifetimeEphemeral,
-			DisplayName:   &displayName,
-			PrivateIpId:   &privateIpId,
-		},
-	}
-	createResp, err := vnClient.CreatePublicIp(ctx, createReq)
-	if err != nil {
-		return "", fmt.Errorf("failed to create new public IP: %w", err)
+	createPublicIP := func() (string, error) {
+		createResp, err := vnClient.CreatePublicIp(ctx, core.CreatePublicIpRequest{
+			CreatePublicIpDetails: core.CreatePublicIpDetails{
+				CompartmentId: &compartmentId,
+				Lifetime:      core.CreatePublicIpDetailsLifetimeEphemeral,
+				DisplayName:   &displayName,
+				PrivateIpId:   &privateIpId,
+			},
+		})
+		if err != nil {
+			return "", err
+		}
+		if createResp.IpAddress == nil || *createResp.IpAddress == "" {
+			return "", fmt.Errorf("new public IP address is nil")
+		}
+		return *createResp.IpAddress, nil
 	}
 
-	if createResp.IpAddress == nil {
-		return "", fmt.Errorf("new public IP address is nil")
+	newIP, createErr := createPublicIP()
+	if createErr == nil {
+		return newIP, nil
 	}
+	released := "旧公网IP已释放"
+	if oldPublicIPAddress != "" {
+		released = fmt.Sprintf("旧公网IP %s 已释放", oldPublicIPAddress)
+	}
+	log.Printf("ChangePublicIP: 创建新公网 IP 失败，%s 后重试一次: %v", publicIPCreateRetryDelay, createErr)
+	timer := time.NewTimer(publicIPCreateRetryDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return "", fmt.Errorf("%s，创建新公网IP失败且重试被取消，需人工在 OCI 控制台补建: %w", released, createErr)
+	case <-timer.C:
+	}
+	newIP, retryErr := createPublicIP()
+	if retryErr != nil {
+		return "", fmt.Errorf("%s，但创建新公网IP失败（已退避重试1次），需人工在 OCI 控制台补建: %w", released, retryErr)
+	}
+	return newIP, nil
+}
 
-	return *createResp.IpAddress, nil
+// resolveInstanceIpv6Strategy 决定「附加 IPv6」是否可以修改 VCN。
+// 受管 VCN 允许自动补齐 IGW/路由/安全列表；外部 VCN 只用现成的 IPv6 配置，
+// 必须同时已有 VCN IPv6 网段和子网 /64，否则返回明确错误，绝不为外部 VCN 新建/改写任何资源。
+func resolveInstanceIpv6Strategy(vcn *core.Vcn, subnet *core.Subnet) (prepare bool, prefix string, err error) {
+	if isManagedVcn(vcn) {
+		return true, "", nil
+	}
+	vcnPrefix := vcnIpv6Cidr(vcn)
+	subnetPrefix := subnetIpv6Prefix(subnet)
+	if vcnPrefix == "" || subnetPrefix == "" {
+		return false, "", fmt.Errorf("外部 VCN 未启用 IPv6，请先在 OCI 控制台为 VCN 与子网配置 IPv6 后再附加")
+	}
+	return false, subnetPrefix, nil
 }
 
 // CreateIpv6ByInstanceId 通过实例ID创建并附加IPv6地址
@@ -458,14 +562,21 @@ func (s *OCIService) CreateIpv6ByInstanceId(ctx context.Context, user *models.Oc
 		return "", fmt.Errorf("failed to get VCN: %w", err)
 	}
 
-	// 补齐整条 IPv6 链路：VCN /56、子网 /64、::/0 路由、安全列表 ::/0
-	compartmentId := user.OciTenantID
-	if instance.CompartmentId != nil && *instance.CompartmentId != "" {
-		compartmentId = *instance.CompartmentId
-	}
-	prefix, err := s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, &vcnResp.Vcn, &subnetResp.Subnet)
+	// 外部 VCN 只做只读检查，绝不补齐网关/路由/安全列表/子网前缀；
+	// 受管 VCN 保持完整 PrepareInstanceIpv6。
+	prepareVcn, prefix, err := resolveInstanceIpv6Strategy(&vcnResp.Vcn, &subnetResp.Subnet)
 	if err != nil {
 		return "", err
+	}
+	if prepareVcn {
+		compartmentId := user.OciTenantID
+		if instance.CompartmentId != nil && *instance.CompartmentId != "" {
+			compartmentId = *instance.CompartmentId
+		}
+		prefix, err = s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, &vcnResp.Vcn, &subnetResp.Subnet)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	createIpv6Req := core.CreateIpv6Request{

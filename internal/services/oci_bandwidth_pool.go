@@ -514,13 +514,17 @@ func (s *Bandwidth500Service) acquireSharedNlb(ctx context.Context, user *models
 	return s.ensureSharedNlb(ctx, user, nlbClient, compartmentID, subnetID, vcnID)
 }
 
-// resolvePoolNlb 校验并返回指定 NLB 的 ID 与公网 IP
+// resolvePoolNlb 校验并返回指定 NLB 的 ID 与公网 IP。
+// VCN 校验复用 fetchNlbSameVcn：获取客户端/子网失败或子网缺失都属于「无法证明 VCN 一致」，
+// 必须 fail-closed 返回错误，不能用私有 IP 指向不可达的 NLB。
 func (s *Bandwidth500Service) resolvePoolNlb(ctx context.Context, user *models.OciUser, nlbClient networkloadbalancer.NetworkLoadBalancerClient, vcnID, nlbID string) (string, string, error) {
-	detail, err := nlbClient.GetNetworkLoadBalancer(ctx, networkloadbalancer.GetNetworkLoadBalancerRequest{
-		NetworkLoadBalancerId: &nlbID,
-	})
+	vnClient, err := s.ociService.GetVirtualNetworkClient(user)
 	if err != nil {
-		return "", "", fmt.Errorf("获取 ELB %s 失败: %w", nlbID, ClassifyOCIError(err))
+		return "", "", fmt.Errorf("无法校验 ELB %s 所属 VCN: %w", nlbID, err)
+	}
+	detail, err := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, nlbID, vcnID)
+	if err != nil {
+		return "", "", err
 	}
 	tags := detail.FreeformTags
 	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
@@ -529,21 +533,9 @@ func (s *Bandwidth500Service) resolvePoolNlb(ctx context.Context, user *models.O
 	if tags[tagModeKey] == ModeDedicated {
 		return "", "", fmt.Errorf("ELB %s 处于独享全端口模式，无法加入共享池", nlbID)
 	}
-	if detail.LifecycleState != networkloadbalancer.LifecycleStateActive {
-		return "", "", fmt.Errorf("ELB %s 当前状态为 %s，请等待其可用", nlbID, detail.LifecycleState)
-	}
 	publicIP := getPublicIPFromNlbAddresses(detail.IpAddresses)
 	if publicIP == "" {
 		return "", "", fmt.Errorf("ELB %s 暂无公网 IP，无法作为共享访问入口", nlbID)
-	}
-
-	// ELB 与实例必须同属一个 VCN，否则后端私有 IP 无法被转发
-	if vcnID != "" && detail.SubnetId != nil {
-		if vnClient, err := s.ociService.GetVirtualNetworkClient(user); err == nil {
-			if sub, err := vnClient.GetSubnet(ctx, core.GetSubnetRequest{SubnetId: detail.SubnetId}); err == nil && sub.VcnId != nil && *sub.VcnId != vcnID {
-				return "", "", fmt.Errorf("ELB %s 属于其它 VCN，无法分配给当前 VCN 内的实例", nlbID)
-			}
-		}
 	}
 	return nlbID, publicIP, nil
 }

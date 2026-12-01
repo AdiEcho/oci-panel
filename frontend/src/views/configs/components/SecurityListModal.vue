@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
 import { Loader2, Shield, Plus, Unlock, Trash2 } from '@lucide/vue'
-import { vcnApi } from '@/api'
+import { vcnApi, type AddSecurityRuleReq, type SecurityListData, type SecurityRule } from '@/api'
 import { toast } from '@/composables/useToast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -32,7 +32,7 @@ const deleting = ref(false)
 const addingRule = ref(false)
 const showAddRuleModal = ref(false)
 
-const securityList = ref<any>(null)
+const securityList = ref<SecurityListData | null>(null)
 
 const addRuleForm = reactive({
   isIngress: true,
@@ -46,7 +46,7 @@ const addRuleForm = reactive({
 watch(
   () => props.open,
   async open => {
-    if (open && props.vcn) {
+    if (open) {
       await loadSecurityList()
     }
   }
@@ -54,13 +54,23 @@ watch(
 
 const close = () => emit('update:open', false)
 
+// 安全列表所有操作都必须绑定具体 VCN，后端 vcnId 为必填；缺失时提示并中止，避免静默发出无效请求。
+const requireVcn = (): VCN | null => {
+  if (!props.vcn?.id) {
+    toast.warning('未选择 VCN，请先关闭弹窗并从 VCN 列表重新打开安全列表')
+    return null
+  }
+  return props.vcn
+}
+
 const loadSecurityList = async () => {
-  if (!props.vcn) return
+  const vcn = requireVcn()
+  if (!vcn) return
   loading.value = true
   try {
     const response = await vcnApi.securityList({
       configId: props.userId,
-      vcnId: props.vcn.id
+      vcnId: vcn.id
     })
     securityList.value = response.data
   } catch (error: any) {
@@ -70,22 +80,28 @@ const loadSecurityList = async () => {
   }
 }
 
-const formatPortRange = (rule: any) => {
+const formatPortRange = (rule: SecurityRule) => {
   if (rule.protocolName === '所有协议' || rule.protocolName === 'all') return '所有'
   if (rule.protocolName === 'ICMP' || rule.protocolName === 'ICMPv6') {
-    if (rule.icmpType !== undefined) {
-      return `Type: ${rule.icmpType}${rule.icmpCode !== undefined ? ', Code: ' + rule.icmpCode : ''}`
+    if (rule.icmpType !== undefined && rule.icmpType !== null) {
+      return `Type: ${rule.icmpType}${
+        rule.icmpCode !== undefined && rule.icmpCode !== null ? ', Code: ' + rule.icmpCode : ''
+      }`
     }
     return '所有'
   }
-  if (rule.portMin && rule.portMax) {
-    if (rule.portMin === rule.portMax) return rule.portMin
-    return `${rule.portMin}-${rule.portMax}`
+  // 后端字段为 portRangeMin/portRangeMax，旧字段 portMin/portMax 仅作兼容回退
+  const portMin = rule.portRangeMin ?? rule.portMin
+  const portMax = rule.portRangeMax ?? rule.portMax
+  if (portMin && portMax) {
+    if (portMin === portMax) return String(portMin)
+    return `${portMin}-${portMax}`
   }
   return '所有'
 }
 
 const openAddRuleForm = (type: 'ingress' | 'egress') => {
+  if (!requireVcn()) return
   addRuleForm.isIngress = type === 'ingress'
   addRuleForm.protocol = 'all'
   addRuleForm.cidr = '0.0.0.0/0'
@@ -96,11 +112,19 @@ const openAddRuleForm = (type: 'ingress' | 'egress') => {
 }
 
 // 端口 1-65535 等价于放开所有端口，按「所有协议」提交，避免只放行 TCP。
+// v-model.number 清空后得到 ""，必须先显式转数字，不能依赖隐式比较。
+const toPortNumber = (value: unknown): number => {
+  if (typeof value === 'string' && value.trim() === '') return Number.NaN
+  return Number(value)
+}
+const portMinValue = computed(() => toPortNumber(addRuleForm.portMin))
+const portMaxValue = computed(() => toPortNumber(addRuleForm.portMax))
+const isValidPort = (value: number) => Number.isInteger(value) && value >= 1 && value <= 65535
 const allPortsSelected = computed(
   () =>
     (addRuleForm.protocol === '6' || addRuleForm.protocol === '17') &&
-    addRuleForm.portMin <= 1 &&
-    addRuleForm.portMax >= 65535
+    portMinValue.value === 1 &&
+    portMaxValue.value === 65535
 )
 
 const submitAddRule = async () => {
@@ -108,19 +132,28 @@ const submitAddRule = async () => {
     toast.warning('请输入CIDR地址')
     return
   }
+  const usesPorts = addRuleForm.protocol === '6' || addRuleForm.protocol === '17'
+  const portMin = portMinValue.value
+  const portMax = portMaxValue.value
+  if (usesPorts && !allPortsSelected.value && (!isValidPort(portMin) || !isValidPort(portMax) || portMin > portMax)) {
+    toast.warning('端口范围无效：请输入 1-65535 的整数，且最小端口不能大于最大端口')
+    return
+  }
+  const vcn = requireVcn()
+  if (!vcn) return
   addingRule.value = true
   try {
     const protocol = allPortsSelected.value ? 'all' : addRuleForm.protocol
-    const params: any = {
+    const params: AddSecurityRuleReq = {
       configId: props.userId,
-      vcnId: props.vcn?.id,
+      vcnId: vcn.id,
       isIngress: addRuleForm.isIngress,
       protocol,
       description: addRuleForm.description || undefined
     }
     if (protocol === '6' || protocol === '17') {
-      params.portMin = addRuleForm.portMin
-      params.portMax = addRuleForm.portMax
+      params.portMin = portMin
+      params.portMax = portMax
     }
     if (addRuleForm.isIngress) {
       params.source = addRuleForm.cidr
@@ -140,11 +173,13 @@ const submitAddRule = async () => {
 
 const releaseAllRules = async () => {
   if (!confirm('确定要放行所有规则吗？这将允许所有入站和出站流量。')) return
+  const vcn = requireVcn()
+  if (!vcn) return
   releasing.value = true
   try {
     await vcnApi.releaseSecurityRules({
       configId: props.userId,
-      vcnId: props.vcn?.id
+      vcnId: vcn.id
     })
     toast.success('安全规则已放行')
     await loadSecurityList()
@@ -158,11 +193,13 @@ const releaseAllRules = async () => {
 const deleteVcn = async () => {
   if (!confirm(`确定要删除VCN "${props.vcn?.displayName}" 吗？此操作将删除VCN及其所有子网、网关等资源，且不可恢复！`))
     return
+  const vcn = requireVcn()
+  if (!vcn) return
   deleting.value = true
   try {
     await vcnApi.delete({
       configId: props.userId,
-      vcnId: props.vcn?.id
+      vcnId: vcn.id
     })
     toast.success('VCN删除成功')
     emit('refresh')

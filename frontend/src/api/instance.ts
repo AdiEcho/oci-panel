@@ -9,8 +9,13 @@ export const instanceApi = {
   changeIP: (userId: string, instanceId: string) =>
     post<{ newIP?: string }>('/instance/changeIP', { userId, instanceId }),
   updateName: (req: { userId: string; instanceId?: string; displayName: string }) => post('/instance/updateName', req),
-  updateConfig: (req: { userId: string; instanceId?: string; ocpus: number; memoryInGBs: number }) =>
-    post('/instance/updateConfig', req),
+  updateConfig: (req: {
+    userId: string
+    instanceId?: string
+    ocpus: number
+    memoryInGBs: number
+    autoRestart: boolean
+  }) => post('/instance/updateConfig', req),
   updateBootVolume: (req: { userId: string; instanceId?: string; sizeInGBs: number; vpusPerGB: number }) =>
     post('/instance/updateBootVolume', req),
   attachIPv6: (req: { userId: string; instanceId?: string }) => post<{ ipv6?: string }>('/instance/attachIPv6', req),

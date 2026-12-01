@@ -124,17 +124,25 @@ func (s *OCIService) EnsureVcnIpv6(ctx context.Context, vnClient core.VirtualNet
 
 // ensureInternetGateway 返回 VCN 的 Internet 网关，缺失时创建。
 func (s *OCIService) ensureInternetGateway(ctx context.Context, vnClient core.VirtualNetworkClient, compartmentId string, vcn *core.Vcn) (*string, error) {
-	resp, err := vnClient.ListInternetGateways(ctx, core.ListInternetGatewaysRequest{
-		CompartmentId:  &compartmentId,
-		VcnId:          vcn.Id,
-		LifecycleState: core.InternetGatewayLifecycleStateAvailable,
+	// 全量分页：只取首页会漏掉已存在的网关，进而重复创建。
+	gateways, err := paginate(func(page *string) ([]core.InternetGateway, *string, error) {
+		resp, err := vnClient.ListInternetGateways(ctx, core.ListInternetGatewaysRequest{
+			CompartmentId:  &compartmentId,
+			VcnId:          vcn.Id,
+			LifecycleState: core.InternetGatewayLifecycleStateAvailable,
+			Page:           page,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return resp.Items, resp.OpcNextPage, nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("获取Internet网关列表失败: %w", err)
 	}
-	for i := range resp.Items {
-		if resp.Items[i].Id != nil {
-			return resp.Items[i].Id, nil
+	for i := range gateways {
+		if gateways[i].Id != nil {
+			return gateways[i].Id, nil
 		}
 	}
 
@@ -167,12 +175,17 @@ func (s *OCIService) ensureInternetGateway(ctx context.Context, vnClient core.Vi
 	return createResp.Id, nil
 }
 
-// ensureIpv6Route 在默认路由表补 ::/0 指向 Internet 网关，已有则跳过。
-func (s *OCIService) ensureIpv6Route(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn, internetGatewayId *string) error {
-	if vcn.DefaultRouteTableId == nil || internetGatewayId == nil {
+// ensureIpv6Route 在子网实际使用的路由表补 ::/0 指向 Internet 网关，已有则跳过。
+// 路由优先使用 subnet.RouteTableId，为空才回退 VCN 默认路由表。
+func (s *OCIService) ensureIpv6Route(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn, subnet *core.Subnet, internetGatewayId *string) error {
+	routeTableId := vcn.DefaultRouteTableId
+	if subnet != nil && subnet.RouteTableId != nil && *subnet.RouteTableId != "" {
+		routeTableId = subnet.RouteTableId
+	}
+	if routeTableId == nil || internetGatewayId == nil {
 		return nil
 	}
-	resp, err := vnClient.GetRouteTable(ctx, core.GetRouteTableRequest{RtId: vcn.DefaultRouteTableId})
+	resp, err := vnClient.GetRouteTable(ctx, core.GetRouteTableRequest{RtId: routeTableId})
 	if err != nil {
 		return fmt.Errorf("获取路由表失败: %w", err)
 	}
@@ -194,7 +207,7 @@ func (s *OCIService) ensureIpv6Route(ctx context.Context, vnClient core.VirtualN
 		NetworkEntityId: internetGatewayId,
 	})
 	_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
-		RtId:                    vcn.DefaultRouteTableId,
+		RtId:                    routeTableId,
 		UpdateRouteTableDetails: core.UpdateRouteTableDetails{RouteRules: rules},
 	})
 	if err != nil {
@@ -203,75 +216,84 @@ func (s *OCIService) ensureIpv6Route(ctx context.Context, vnClient core.VirtualN
 	return nil
 }
 
-// ensureIpv6SecurityList 向默认安全列表追加 ::/0 放行，保留已有规则。
-func (s *OCIService) ensureIpv6SecurityList(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn) error {
-	return s.ensureSecurityListRules(ctx, vnClient, vcn, false, true)
+// securityListRuleClient 是安全列表读写的最小接口，便于直接测试真实的追加逻辑。
+// core.VirtualNetworkClient 以值接收者实现这些方法，可直接传入。
+type securityListRuleClient interface {
+	GetSecurityList(ctx context.Context, request core.GetSecurityListRequest) (core.GetSecurityListResponse, error)
+	UpdateSecurityList(ctx context.Context, request core.UpdateSecurityListRequest) (core.UpdateSecurityListResponse, error)
 }
 
-// ensureOpenSecurityList 向默认安全列表放行全部协议（IPv4 + 可选 IPv6），保留已有规则。
+// securityListIdsForSubnet 返回子网实际生效的安全列表：优先子网绑定的列表，
+// 为空时回退 VCN 默认安全列表。
+func securityListIdsForSubnet(vcn *core.Vcn, subnet *core.Subnet) []string {
+	if subnet != nil && len(subnet.SecurityListIds) > 0 {
+		return subnet.SecurityListIds
+	}
+	if vcn != nil && vcn.DefaultSecurityListId != nil && *vcn.DefaultSecurityListId != "" {
+		return []string{*vcn.DefaultSecurityListId}
+	}
+	return nil
+}
+
+// ensureIpv6SecurityList 向子网（未绑定则默认）安全列表追加 ::/0 放行，保留已有规则。
+func (s *OCIService) ensureIpv6SecurityList(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn, subnet *core.Subnet) error {
+	return s.ensureVcnSecurityListRules(ctx, vnClient, vcn, subnet, false, true)
+}
+
+// ensureOpenSecurityList 向默认安全列表追加全部协议放行（IPv4 + 可选 IPv6），保留已有规则。
 func (s *OCIService) ensureOpenSecurityList(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn, ipv6Enabled bool) error {
-	return s.ensureSecurityListRules(ctx, vnClient, vcn, true, ipv6Enabled)
+	return s.ensureVcnSecurityListRules(ctx, vnClient, vcn, nil, true, ipv6Enabled)
 }
 
-func (s *OCIService) ensureSecurityListRules(ctx context.Context, vnClient core.VirtualNetworkClient, vcn *core.Vcn, ipv4Enabled, ipv6Enabled bool) error {
-	if vcn.DefaultSecurityListId == nil {
+func (s *OCIService) ensureVcnSecurityListRules(ctx context.Context, client securityListRuleClient, vcn *core.Vcn, subnet *core.Subnet, ipv4Enabled, ipv6Enabled bool) error {
+	for _, securityListId := range securityListIdsForSubnet(vcn, subnet) {
+		securityListId := securityListId
+		if err := s.ensureSecurityListRulesForList(ctx, client, &securityListId, ipv4Enabled, ipv6Enabled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureSecurityListRulesForList 只向指定安全列表追加缺失的 all 协议放行规则，
+// 绝不整体替换已有规则；重复调用不会产生重复规则。
+func (s *OCIService) ensureSecurityListRulesForList(ctx context.Context, client securityListRuleClient, securityListId *string, ipv4Enabled, ipv6Enabled bool) error {
+	if securityListId == nil || *securityListId == "" {
 		return nil
 	}
-	resp, err := vnClient.GetSecurityList(ctx, core.GetSecurityListRequest{SecurityListId: vcn.DefaultSecurityListId})
+	resp, err := client.GetSecurityList(ctx, core.GetSecurityListRequest{SecurityListId: securityListId})
 	if err != nil {
-		return fmt.Errorf("获取安全列表失败: %w", err)
+		return fmt.Errorf("获取安全列表 %s 失败: %w", *securityListId, err)
 	}
 
-	allProtocol := "all"
-	missingIngress := make([]string, 0, 2)
-	missingEgress := make([]string, 0, 2)
+	wantedIngress := make([]string, 0, 2)
+	wantedEgress := make([]string, 0, 2)
 	if ipv4Enabled {
-		missingIngress = append(missingIngress, "0.0.0.0/0")
-		missingEgress = append(missingEgress, "0.0.0.0/0")
+		wantedIngress = append(wantedIngress, "0.0.0.0/0")
+		wantedEgress = append(wantedEgress, "0.0.0.0/0")
 	}
 	if ipv6Enabled {
-		missingIngress = append(missingIngress, "::/0")
-		missingEgress = append(missingEgress, "::/0")
+		wantedIngress = append(wantedIngress, "::/0")
+		wantedEgress = append(wantedEgress, "::/0")
 	}
 
-	filterIngress := func(cidrs []string) []string {
-		missing := cidrs[:0]
-		for _, cidr := range cidrs {
-			found := false
-			for _, rule := range resp.IngressSecurityRules {
-				if rule.Source != nil && *rule.Source == cidr && isAllProtocolRule(rule.Protocol) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				missing = append(missing, cidr)
-			}
+	missingIngress := make([]string, 0, len(wantedIngress))
+	for _, cidr := range wantedIngress {
+		if !hasAllProtocolRule(resp.IngressSecurityRules, cidr) {
+			missingIngress = append(missingIngress, cidr)
 		}
-		return missing
 	}
-	filterEgress := func(cidrs []string) []string {
-		missing := cidrs[:0]
-		for _, cidr := range cidrs {
-			found := false
-			for _, rule := range resp.EgressSecurityRules {
-				if rule.Destination != nil && *rule.Destination == cidr && isAllProtocolRule(rule.Protocol) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				missing = append(missing, cidr)
-			}
+	missingEgress := make([]string, 0, len(wantedEgress))
+	for _, cidr := range wantedEgress {
+		if !hasAllProtocolEgressRule(resp.EgressSecurityRules, cidr) {
+			missingEgress = append(missingEgress, cidr)
 		}
-		return missing
 	}
-	missingIngress = filterIngress(missingIngress)
-	missingEgress = filterEgress(missingEgress)
 	if len(missingIngress) == 0 && len(missingEgress) == 0 {
 		return nil
 	}
 
+	allProtocol := "all"
 	ingress := append([]core.IngressSecurityRule{}, resp.IngressSecurityRules...)
 	egress := append([]core.EgressSecurityRule{}, resp.EgressSecurityRules...)
 	for _, cidr := range missingIngress {
@@ -282,17 +304,35 @@ func (s *OCIService) ensureSecurityListRules(ctx context.Context, vnClient core.
 		cidr := cidr
 		egress = append(egress, core.EgressSecurityRule{Protocol: &allProtocol, Destination: &cidr})
 	}
-	_, err = vnClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
-		SecurityListId: vcn.DefaultSecurityListId,
+	_, err = client.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
+		SecurityListId: securityListId,
 		UpdateSecurityListDetails: core.UpdateSecurityListDetails{
 			IngressSecurityRules: ingress,
 			EgressSecurityRules:  egress,
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("放行安全列表失败: %w", err)
+		return fmt.Errorf("放行安全列表 %s 失败: %w", *securityListId, err)
 	}
 	return nil
+}
+
+func hasAllProtocolRule(rules []core.IngressSecurityRule, cidr string) bool {
+	for _, rule := range rules {
+		if rule.Source != nil && *rule.Source == cidr && isAllProtocolRule(rule.Protocol) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAllProtocolEgressRule(rules []core.EgressSecurityRule, cidr string) bool {
+	for _, rule := range rules {
+		if rule.Destination != nil && *rule.Destination == cidr && isAllProtocolRule(rule.Protocol) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAllProtocolRule 判断安全列表规则是否放行全部协议（Protocol 为 "all" 或未设置）。
@@ -372,10 +412,10 @@ func (s *OCIService) PrepareInstanceIpv6(ctx context.Context, vnClient core.Virt
 	if err != nil {
 		return "", err
 	}
-	if err := s.ensureIpv6Route(ctx, vnClient, vcn, gatewayId); err != nil {
+	if err := s.ensureIpv6Route(ctx, vnClient, vcn, subnet, gatewayId); err != nil {
 		return "", err
 	}
-	if err := s.ensureIpv6SecurityList(ctx, vnClient, vcn); err != nil {
+	if err := s.ensureIpv6SecurityList(ctx, vnClient, vcn, subnet); err != nil {
 		return "", err
 	}
 	return s.EnsureSubnetIpv6(ctx, vnClient, compartmentId, vcn, subnet)

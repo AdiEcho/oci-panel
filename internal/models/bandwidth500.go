@@ -29,6 +29,7 @@ type Bandwidth500Binding struct {
 	Region           string    `gorm:"column:region;index;type:varchar(64)" json:"region"`
 	VcnID            string    `gorm:"column:vcn_id;index;type:varchar(255)" json:"vcnId"`
 	Mode             string    `gorm:"column:mode;type:varchar(32)" json:"mode"` // dedicated, shared-ports
+	SSHPort          int       `gorm:"column:ssh_port" json:"sshPort"`           // 开启时使用的实例健康检查端口，用于重复开启幂等校验
 	VnicID           string    `gorm:"column:vnic_id;type:varchar(255)" json:"vnicId"`
 	PrivateIP        string    `gorm:"column:private_ip;type:varchar(64)" json:"privateIp"`
 	NatGatewayID     string    `gorm:"column:nat_gateway_id;type:varchar(255)" json:"natGatewayId"`

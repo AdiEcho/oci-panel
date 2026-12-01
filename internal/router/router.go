@@ -35,7 +35,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 
 	ociService := services.NewOCIService(cfg)
 	instanceService := services.NewInstanceService(ociService)
-	ipService := services.NewIpService(ociService)
 	wsService := services.NewWebSocketService()
 	schedulerService := services.NewSchedulerService(ociService)
 	taskService := services.NewTaskService(database.GetDB(), ociService)
@@ -82,8 +81,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			oci.POST("/addCfg", ociCtrl.AddCfg)
 			oci.POST("/updateCfgName", ociCtrl.UpdateCfgName)
 			oci.POST("/removeCfg", ociCtrl.RemoveCfg)
-			oci.POST("/createInstance", taskCtrl.CreateTask)
-			oci.POST("/createTaskPage", ociCtrl.CreateTaskPage)
 			oci.POST("/uploadKey", ociCtrl.UploadKey)
 			oci.POST("/details", ociCtrl.GetConfigDetails)
 			oci.POST("/details/instances", ociCtrl.GetConfigInstances)
@@ -92,7 +89,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			oci.POST("/elb/list", ociCtrl.ListElbPools)
 			oci.POST("/elb/create", ociCtrl.CreateElbPool)
 			oci.POST("/elb/delete", ociCtrl.DeleteElbPool)
-			oci.POST("/details/clearCache", ociCtrl.ClearConfigCache)
 			oci.POST("/tenant/info", ociCtrl.GetTenantInfo)
 			oci.POST("/tenant/updatePwdEx", ociCtrl.UpdatePasswordExpiry)
 			oci.POST("/tenant/updateUserInfo", ociCtrl.UpdateUserInfo)
@@ -115,7 +111,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 		instanceCtrl := controllers.NewInstanceController(instanceService, wsService)
 		instance := api.Group("/instance")
 		{
-			instance.POST("/list", instanceCtrl.ListInstances)
 			instance.POST("/start", instanceCtrl.StartInstance)
 			instance.POST("/stop", instanceCtrl.StopInstance)
 			instance.POST("/reboot", instanceCtrl.RebootInstance)
@@ -127,7 +122,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			instance.POST("/createCloudShell", instanceCtrl.CreateCloudShell)
 			instance.POST("/attachIPv6", instanceCtrl.AttachIPv6)
 			instance.POST("/autoRescue", instanceCtrl.AutoRescue)
-			instance.POST("/check500MbpsSupport", instanceCtrl.Check500MbpsSupport)
 			instance.POST("/enable500Mbps", instanceCtrl.Enable500Mbps)
 			instance.POST("/disable500Mbps", instanceCtrl.Disable500Mbps)
 			instance.POST("/bandwidth500/status", instanceCtrl.GetStatus500Mbps)
@@ -142,13 +136,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			bootVolume.POST("/delete", instanceCtrl.DeleteBootVolume)
 		}
 
-		ipCtrl := controllers.NewIpController(ipService)
-		ip := api.Group("/ip")
-		{
-			ip.POST("/change", ipCtrl.ChangePublicIp)
-			ip.POST("/attachIpv6", ipCtrl.AttachIpv6)
-		}
-
 		keyCtrl := controllers.NewKeyController()
 		key := api.Group("/key")
 		{
@@ -157,7 +144,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			key.POST("/update", keyCtrl.UpdateKey)
 			key.POST("/delete", keyCtrl.DeleteKey)
 			key.GET("/standalone", keyCtrl.GetAllStandaloneKeys)
-			key.GET("/detail", keyCtrl.GetKeyByID)
 		}
 
 		proxyCtrl := controllers.NewProxyController(ociService)
@@ -193,7 +179,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			preset.POST("/update", presetCtrl.UpdatePreset)
 			preset.POST("/delete", presetCtrl.DeletePreset)
 			preset.GET("/list", presetCtrl.ListPresets)
-			preset.GET("/detail", presetCtrl.GetPreset)
 		}
 
 		telegramCtrl := controllers.NewTelegramController(telegramService)
@@ -205,7 +190,6 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			telegram.POST("/sendTestMessage", telegramCtrl.SendTestMessage)
 			telegram.POST("/startBot", telegramCtrl.StartBot)
 			telegram.POST("/stopBot", telegramCtrl.StopBot)
-			telegram.GET("/status", telegramCtrl.GetBotStatus)
 		}
 	}
 

@@ -51,6 +51,7 @@ export type {
   TrafficCondition,
   TrafficData,
   SecurityListData,
+  SecurityRule,
   AddSecurityRuleReq,
   ElbPoolItem
 } from './oci'

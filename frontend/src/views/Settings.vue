@@ -35,7 +35,6 @@ const loading = ref(false)
 const refreshing = ref(false)
 
 const config = ref({
-  keyDirPath: '',
   logLevel: ''
 })
 
@@ -683,10 +682,6 @@ const systemInfo = [
             <Loader2 class="w-8 h-8 mx-auto animate-spin text-primary" />
           </div>
           <template v-else>
-            <div class="flex items-center justify-between px-6 py-4">
-              <span class="text-muted-foreground">密钥目录</span>
-              <span class="font-mono text-sm">{{ config.keyDirPath || 'N/A' }}</span>
-            </div>
             <div class="flex items-center justify-between px-6 py-4">
               <span class="text-muted-foreground">日志级别</span>
               <span class="font-medium">{{ config.logLevel || 'N/A' }}</span>

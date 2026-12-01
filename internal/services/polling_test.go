@@ -73,6 +73,60 @@ func TestWaitForStateImmediate(t *testing.T) {
 	}
 }
 
+// TestWaitForStateDetailedReportsLastError 验证 P2-8：超时后返回最后一次轮询错误。
+func TestWaitForStateDetailedReportsLastError(t *testing.T) {
+	pollErr := errors.New("permission denied")
+	calls := 0
+	_, ok, lastErr := waitForStateDetailed(context.Background(), 3, 0, func() (string, error) {
+		calls++
+		return "", pollErr
+	}, func(string) bool { return false })
+	if ok {
+		t.Fatal("expected not ready")
+	}
+	if calls != 3 {
+		t.Fatalf("calls = %d, want 3", calls)
+	}
+	if !errors.Is(lastErr, pollErr) {
+		t.Fatalf("lastErr = %v, want %v", lastErr, pollErr)
+	}
+}
+
+// TestWaitForStateDetailedClearsErrorAfterSuccessfulPoll 验证最后一次查询成功时，
+// 超时错误不会被更早的瞬时错误掩盖。
+func TestWaitForStateDetailedClearsErrorAfterSuccessfulPoll(t *testing.T) {
+	calls := 0
+	last, ok, lastErr := waitForStateDetailed(context.Background(), 3, 0, func() (string, error) {
+		calls++
+		if calls == 1 {
+			return "", errors.New("transient")
+		}
+		return "STOPPING", nil
+	}, func(string) bool { return false })
+	if ok {
+		t.Fatal("expected not ready")
+	}
+	if lastErr != nil {
+		t.Fatalf("lastErr = %v, want nil after successful poll", lastErr)
+	}
+	if last != "STOPPING" {
+		t.Fatalf("last = %q, want STOPPING", last)
+	}
+}
+
+// TestWaitForStateDetailedReady 验证就绪时返回 nil 错误。
+func TestWaitForStateDetailedReady(t *testing.T) {
+	last, ok, lastErr := waitForStateDetailed(context.Background(), 3, 0, func() (string, error) {
+		return "AVAILABLE", nil
+	}, func(v string) bool { return v == "AVAILABLE" })
+	if !ok || lastErr != nil {
+		t.Fatalf("ok=%v lastErr=%v, want ready with nil error", ok, lastErr)
+	}
+	if last != "AVAILABLE" {
+		t.Fatalf("last = %q, want AVAILABLE", last)
+	}
+}
+
 func TestWaitForStateCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

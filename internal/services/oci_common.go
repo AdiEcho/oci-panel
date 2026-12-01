@@ -132,6 +132,37 @@ func waitForState[T any](ctx context.Context, maxAttempts int, interval time.Dur
 	return last, false
 }
 
+// waitForStateDetailed 与 waitForState 相同，但额外返回最后一次轮询错误。
+// 调用方可在超时后区分「状态未到达」与「查询本身持续失败」，避免把权限/网络错误
+// 伪装成单纯的 context deadline exceeded。成功就绪时错误一定为 nil。
+func waitForStateDetailed[T any](ctx context.Context, maxAttempts int, interval time.Duration, getState func() (T, error), isReady func(T) bool) (last T, ready bool, lastErr error) {
+	for i := 0; i < maxAttempts; i++ {
+		if ctx.Err() != nil {
+			return last, false, lastErr
+		}
+		v, err := getState()
+		if err != nil {
+			lastErr = err
+		} else {
+			last = v
+			lastErr = nil
+			if isReady(v) {
+				return last, true, nil
+			}
+		}
+		if i+1 < maxAttempts {
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return last, false, lastErr
+			case <-timer.C:
+			}
+		}
+	}
+	return last, false, lastErr
+}
+
 // waitForDeleted 轮询直到资源不存在或进入终态；404 视为删除完成。
 func waitForDeleted[T any](ctx context.Context, maxAttempts int, interval time.Duration, getState func() (T, error), isTerminated func(T) bool) bool {
 	for i := 0; i < maxAttempts; i++ {

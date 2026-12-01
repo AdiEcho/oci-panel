@@ -2,7 +2,10 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -179,6 +182,153 @@ func (s *OCIService) LaunchInstance(ctx context.Context, user *models.OciUser, p
 	return &resp.Instance, nil
 }
 
+// 受管 VCN 的命名与标记：只有这类 VCN 才允许被自动补齐网关/路由/安全列表/子网。
+const (
+	managedVcnName     = "oci-panel-vcn"
+	managedVcnTagKey   = "oci-panel-managed"
+	managedVcnTagValue = "true"
+)
+
+// isManagedVcn 判断 VCN 是否由 oci-panel 创建/管理：名称前缀或 freeform tag 命中其一即可。
+func isManagedVcn(vcn *core.Vcn) bool {
+	if vcn == nil {
+		return false
+	}
+	if vcn.DisplayName != nil && strings.HasPrefix(*vcn.DisplayName, managedVcnName) {
+		return true
+	}
+	return vcn.FreeformTags[managedVcnTagKey] == managedVcnTagValue
+}
+
+type publicSubnetSelection struct {
+	Vcn    *core.Vcn
+	Subnet *core.Subnet
+}
+
+// findReusablePublicSubnet 分页遍历 compartment 内可用 VCN，返回首个允许公网 IP 的子网，
+// 以及首个受管 VCN（用于无公有子网时是否需要新建 VCN）。列表失败必须返回错误，
+// 否则可能误判为「无子网」而重复建网。
+func (s *OCIService) findReusablePublicSubnet(ctx context.Context, vnClient core.VirtualNetworkClient, compartmentId string) (*publicSubnetSelection, *core.Vcn, error) {
+	vcns, err := paginate(func(page *string) ([]core.Vcn, *string, error) {
+		resp, err := vnClient.ListVcns(ctx, core.ListVcnsRequest{
+			CompartmentId:  &compartmentId,
+			LifecycleState: core.VcnLifecycleStateAvailable,
+			Page:           page,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return resp.Items, resp.OpcNextPage, nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("获取VCN列表失败: %w", err)
+	}
+
+	var managedVcn *core.Vcn
+	for i := range vcns {
+		vcn := &vcns[i]
+		if vcn.Id == nil || vcn.LifecycleState != core.VcnLifecycleStateAvailable {
+			continue
+		}
+		if managedVcn == nil && isManagedVcn(vcn) {
+			managedVcn = vcn
+		}
+		subnets, err := paginate(func(page *string) ([]core.Subnet, *string, error) {
+			resp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
+				CompartmentId:  &compartmentId,
+				VcnId:          vcn.Id,
+				LifecycleState: core.SubnetLifecycleStateAvailable,
+				Page:           page,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return resp.Items, resp.OpcNextPage, nil
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("获取VCN %s 的子网列表失败: %w", derefString(vcn.DisplayName), err)
+		}
+		for j := range subnets {
+			subnet := &subnets[j]
+			if subnet.Id == nil {
+				continue
+			}
+			if subnet.ProhibitPublicIpOnVnic != nil && !*subnet.ProhibitPublicIpOnVnic {
+				return &publicSubnetSelection{Vcn: vcn, Subnet: subnet}, managedVcn, nil
+			}
+		}
+	}
+	return nil, managedVcn, nil
+}
+
+// createManagedVcn 新建带受管标记的 VCN，后续自动建网只允许操作这类 VCN。
+func (s *OCIService) createManagedVcn(ctx context.Context, vnClient core.VirtualNetworkClient, compartmentId string, enableIpv6 bool) (*core.Vcn, error) {
+	cidrBlock := "10.0.0.0/16"
+	vcnName := managedVcnName
+	createVcnResp, err := vnClient.CreateVcn(ctx, core.CreateVcnRequest{
+		CreateVcnDetails: core.CreateVcnDetails{
+			CompartmentId: &compartmentId,
+			DisplayName:   &vcnName,
+			CidrBlock:     &cidrBlock,
+			IsIpv6Enabled: &enableIpv6,
+			FreeformTags:  map[string]string{managedVcnTagKey: managedVcnTagValue},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("创建VCN失败: %w", err)
+	}
+	vcnResp, ok := waitForState(ctx, 30, time.Second,
+		func() (core.GetVcnResponse, error) {
+			return vnClient.GetVcn(ctx, core.GetVcnRequest{VcnId: createVcnResp.Id})
+		},
+		func(r core.GetVcnResponse) bool { return r.LifecycleState == core.VcnLifecycleStateAvailable })
+	if !ok {
+		return nil, fmt.Errorf("等待VCN创建超时")
+	}
+	return &vcnResp.Vcn, nil
+}
+
+// vcnIpv4Cidrs 返回 VCN 的 IPv4 网段列表；兼容仅填充已弃用 CidrBlock 字段的响应。
+func vcnIpv4Cidrs(vcn *core.Vcn) []string {
+	if vcn == nil {
+		return nil
+	}
+	if len(vcn.CidrBlocks) > 0 {
+		return vcn.CidrBlocks
+	}
+	if vcn.CidrBlock != nil && *vcn.CidrBlock != "" {
+		return []string{*vcn.CidrBlock}
+	}
+	return nil
+}
+
+// shapeConfigReached 判断实例的 ShapeConfig 是否已到达目标 CPU/内存。
+func shapeConfigReached(config *core.InstanceShapeConfig, ocpus, memoryInGBs float32) bool {
+	if config == nil || config.Ocpus == nil || config.MemoryInGBs == nil {
+		return false
+	}
+	return float32Near(*config.Ocpus, ocpus) && float32Near(*config.MemoryInGBs, memoryInGBs)
+}
+
+func float32Near(a, b float32) bool {
+	return math.Abs(float64(a-b)) < 0.01
+}
+
+// instanceWaitFailure 把轮询超时与最后状态/最后错误一起返回，避免只暴露 context deadline exceeded。
+func instanceWaitFailure(prefix string, state core.InstanceLifecycleStateEnum, lastErr error) error {
+	details := make([]string, 0, 2)
+	if state != "" {
+		details = append(details, "最后状态: "+string(state))
+	}
+	if lastErr != nil {
+		details = append(details, "最后错误: "+lastErr.Error())
+	}
+	if len(details) == 0 {
+		details = append(details, "未获取到实例状态")
+	}
+	return fmt.Errorf("%s（%s）", prefix, strings.Join(details, "，"))
+}
+
 // CreateInstance creates an instance with auto VCN/subnet setup. Uses region-specific clients for thread safety.
 func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, region, shape, architecture, operationSystem string, ocpus, memory float64, disk int, vpusPerGB int64, sshPublicKey string, imageIdParam string, enableIpv6 bool) error {
 	compartmentId := user.OciTenantID
@@ -204,76 +354,62 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		return fmt.Errorf("获取网络客户端失败: %w", err)
 	}
 
-	vcnLifecycleState := core.VcnLifecycleStateAvailable
-	vcnResp, err := vnClient.ListVcns(ctx, core.ListVcnsRequest{
-		CompartmentId:  &compartmentId,
-		LifecycleState: vcnLifecycleState,
-	})
+	selection, managedVcn, err := s.findReusablePublicSubnet(ctx, vnClient, compartmentId)
 	if err != nil {
-		return fmt.Errorf("获取VCN列表失败: %w", err)
+		return err
 	}
 
 	var subnetId string
-	var targetVcn *core.Vcn
 	var selectedVcn *core.Vcn
 	var selectedSubnet *core.Subnet
 	ipv6SubnetCidr := ""
-	for i := range vcnResp.Items {
-		vcn := &vcnResp.Items[i]
-		subnetResp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
-			CompartmentId:  &compartmentId,
-			VcnId:          vcn.Id,
-			LifecycleState: core.SubnetLifecycleStateAvailable,
-		})
-		if err != nil {
-			continue
-		}
-		for j := range subnetResp.Items {
-			subnet := &subnetResp.Items[j]
-			if subnet.ProhibitPublicIpOnVnic != nil && !*subnet.ProhibitPublicIpOnVnic {
-				subnetId = *subnet.Id
-				selectedVcn = vcn
-				selectedSubnet = subnet
-				break
-			}
-		}
-		if subnetId != "" {
-			break
-		}
-		if targetVcn == nil {
-			targetVcn = vcn
-		}
+	assignIpv6 := enableIpv6
+	if selection != nil {
+		subnetId = *selection.Subnet.Id
+		selectedVcn = selection.Vcn
+		selectedSubnet = selection.Subnet
 	}
 
 	if subnetId == "" {
-		cidrBlock := "10.0.0.0/16"
-
+		// 没有公有子网时，只允许在受管 VCN 内自动建网；外部 VCN 绝不被修改。
+		targetVcn := managedVcn
 		if targetVcn == nil {
-			vcnName := "oci-panel-vcn"
-			createVcnResp, err := vnClient.CreateVcn(ctx, core.CreateVcnRequest{
-				CreateVcnDetails: core.CreateVcnDetails{
-					CompartmentId: &compartmentId,
-					DisplayName:   &vcnName,
-					CidrBlock:     &cidrBlock,
-					IsIpv6Enabled: &enableIpv6,
-				},
+			targetVcn, err = s.createManagedVcn(ctx, vnClient, compartmentId, enableIpv6)
+			if err != nil {
+				return err
+			}
+		}
+
+		// 已用网段必须全量收集；列表失败直接返回，避免分配出冲突的子网。
+		existingSubnets, err := paginate(func(page *string) ([]core.Subnet, *string, error) {
+			resp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
+				CompartmentId: &compartmentId,
+				VcnId:         targetVcn.Id,
+				Page:          page,
 			})
 			if err != nil {
-				return fmt.Errorf("创建VCN失败: %w", err)
+				return nil, nil, err
 			}
-			vcnResp, ok := waitForState(ctx, 30, time.Second,
-				func() (core.GetVcnResponse, error) {
-					return vnClient.GetVcn(ctx, core.GetVcnRequest{VcnId: createVcnResp.Id})
-				},
-				func(r core.GetVcnResponse) bool { return r.LifecycleState == core.VcnLifecycleStateAvailable })
-			if !ok {
-				return fmt.Errorf("等待VCN创建超时")
+			return resp.Items, resp.OpcNextPage, nil
+		})
+		if err != nil {
+			return fmt.Errorf("获取子网列表失败: %w", err)
+		}
+		usedIpv4 := make([]string, 0, len(existingSubnets))
+		usedIpv6 := make([]string, 0, len(existingSubnets))
+		for i := range existingSubnets {
+			usedIpv4 = append(usedIpv4, existingSubnets[i].Ipv4CidrBlocks...)
+			if prefix := subnetIpv6Prefix(&existingSubnets[i]); prefix != "" {
+				usedIpv6 = append(usedIpv6, prefix)
 			}
-			targetVcn = &vcnResp.Vcn
-		} else {
-			if len(targetVcn.CidrBlocks) > 0 {
-				cidrBlock = targetVcn.CidrBlocks[0]
-			}
+		}
+
+		subnetCidr, err := FreeSubnetIpv4Cidr(vcnIpv4Cidrs(targetVcn), usedIpv4, defaultSubnetIpv4PrefixLen)
+		if err != nil {
+			return fmt.Errorf("为子网分配 IPv4 网段失败: %w", err)
+		}
+		if err := ensureDistinctSubnetCidr(vcnIpv4Cidrs(targetVcn), subnetCidr); err != nil {
+			return err
 		}
 
 		if enableIpv6 {
@@ -281,26 +417,7 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 			if err != nil {
 				return fmt.Errorf("配置VCN IPv6失败: %w", err)
 			}
-			usedPrefixes := []string{}
-			existingSubnets, listErr := paginate(func(page *string) ([]core.Subnet, *string, error) {
-				resp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
-					CompartmentId: &compartmentId,
-					VcnId:         targetVcn.Id,
-					Page:          page,
-				})
-				if err != nil {
-					return nil, nil, err
-				}
-				return resp.Items, resp.OpcNextPage, nil
-			})
-			if listErr == nil {
-				for i := range existingSubnets {
-					if prefix := subnetIpv6Prefix(&existingSubnets[i]); prefix != "" {
-						usedPrefixes = append(usedPrefixes, prefix)
-					}
-				}
-			}
-			ipv6SubnetCidr, err = FreeSubnetIpv6Cidr(targetVcn.Ipv6CidrBlocks, usedPrefixes)
+			ipv6SubnetCidr, err = FreeSubnetIpv6Cidr(targetVcn.Ipv6CidrBlocks, usedIpv6)
 			if err != nil {
 				return fmt.Errorf("分配子网IPv6前缀失败: %w", err)
 			}
@@ -313,36 +430,37 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 
 		if targetVcn.DefaultRouteTableId != nil {
 			getRtResp, err := vnClient.GetRouteTable(ctx, core.GetRouteTableRequest{RtId: targetVcn.DefaultRouteTableId})
-			if err == nil {
-				hasDefaultRoute := false
-				for _, rule := range getRtResp.RouteRules {
-					if rule.Destination != nil && *rule.Destination == "0.0.0.0/0" {
-						hasDefaultRoute = true
-						break
-					}
+			if err != nil {
+				return fmt.Errorf("获取路由表失败: %w", err)
+			}
+			hasDefaultRoute := false
+			for _, rule := range getRtResp.RouteRules {
+				if rule.Destination != nil && *rule.Destination == "0.0.0.0/0" {
+					hasDefaultRoute = true
+					break
 				}
-				if !hasDefaultRoute {
-					destination := "0.0.0.0/0"
-					newRule := core.RouteRule{
-						Destination:     &destination,
-						DestinationType: core.RouteRuleDestinationTypeCidrBlock,
-						NetworkEntityId: internetGatewayId,
-					}
-					updatedRules := append(getRtResp.RouteRules, newRule)
-					_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
-						RtId: targetVcn.DefaultRouteTableId,
-						UpdateRouteTableDetails: core.UpdateRouteTableDetails{
-							RouteRules: updatedRules,
-						},
-					})
-					if err != nil {
-						return fmt.Errorf("更新路由表失败: %w", err)
-					}
+			}
+			if !hasDefaultRoute {
+				destination := "0.0.0.0/0"
+				newRule := core.RouteRule{
+					Destination:     &destination,
+					DestinationType: core.RouteRuleDestinationTypeCidrBlock,
+					NetworkEntityId: internetGatewayId,
+				}
+				updatedRules := append(append([]core.RouteRule{}, getRtResp.RouteRules...), newRule)
+				_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
+					RtId: targetVcn.DefaultRouteTableId,
+					UpdateRouteTableDetails: core.UpdateRouteTableDetails{
+						RouteRules: updatedRules,
+					},
+				})
+				if err != nil {
+					return fmt.Errorf("更新路由表失败: %w", err)
 				}
 			}
 		}
 		if enableIpv6 {
-			if err := s.ensureIpv6Route(ctx, vnClient, targetVcn, internetGatewayId); err != nil {
+			if err := s.ensureIpv6Route(ctx, vnClient, targetVcn, nil, internetGatewayId); err != nil {
 				return err
 			}
 		}
@@ -353,7 +471,7 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 			CompartmentId:          &compartmentId,
 			VcnId:                  targetVcn.Id,
 			DisplayName:            &subnetName,
-			CidrBlock:              &cidrBlock,
+			CidrBlock:              &subnetCidr,
 			RouteTableId:           targetVcn.DefaultRouteTableId,
 			ProhibitPublicIpOnVnic: &prohibitPublicIp,
 		}
@@ -379,11 +497,24 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		}
 		subnetId = *createSubnetResp.Id
 	} else if enableIpv6 && selectedVcn != nil && selectedSubnet != nil {
-		// 复用已有子网时补齐 IPv6 链路，否则实例拿不到可用的 IPv6 地址
-		ipv6SubnetCidr, err = s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, selectedVcn, selectedSubnet)
-		if err != nil {
-			return fmt.Errorf("配置IPv6失败: %w", err)
+		if isManagedVcn(selectedVcn) {
+			// 受管 VCN：保持自动补齐 IGW/路由/安全列表/子网前缀。
+			ipv6SubnetCidr, err = s.PrepareInstanceIpv6(ctx, vnClient, compartmentId, selectedVcn, selectedSubnet)
+			if err != nil {
+				return fmt.Errorf("配置IPv6失败: %w", err)
+			}
+		} else if vcnIpv6Cidr(selectedVcn) != "" && subnetIpv6Prefix(selectedSubnet) != "" {
+			// 外部 VCN 已有完整 IPv6 链路时直接复用，不修改其任何配置。
+			ipv6SubnetCidr = subnetIpv6Prefix(selectedSubnet)
+		} else {
+			assignIpv6 = false
+			log.Printf("Warning: 子网 %s 所属 VCN 非受管且未同时具备 VCN IPv6 网段与子网 IPv6 前缀，实例将以 IPv4 创建", derefString(selectedSubnet.DisplayName))
 		}
+	}
+
+	// 复用子网时以子网的可用域为准，避免实例与子网不在同一 AD。
+	if selectedSubnet != nil && selectedSubnet.AvailabilityDomain != nil && *selectedSubnet.AvailabilityDomain != "" {
+		availabilityDomain = *selectedSubnet.AvailabilityDomain
 	}
 
 	resolvedShape := shape
@@ -451,7 +582,7 @@ func (s *OCIService) CreateInstance(ctx context.Context, user *models.OciUser, r
 		SshPublicKey:       sshPublicKey,
 		BootVolumeSizeGBs:  int64(disk),
 		BootVolumeVpuPerGB: vpusPerGB,
-		AssignIpv6Ip:       enableIpv6,
+		AssignIpv6Ip:       assignIpv6,
 		Ipv6SubnetCidr:     ipv6SubnetCidr,
 	}
 
@@ -745,23 +876,18 @@ func (s *OCIService) UpdateInstanceShape(ctx context.Context, user *models.OciUs
 
 		timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		for {
-			select {
-			case <-timeoutCtx.Done():
-				return fmt.Errorf("timeout waiting for instance to stop")
-			default:
+		last, stopped, lastErr := waitForStateDetailed(timeoutCtx, 200, 3*time.Second,
+			func() (core.GetInstanceResponse, error) {
+				return client.GetInstance(timeoutCtx, core.GetInstanceRequest{InstanceId: instance.Id})
+			},
+			func(r core.GetInstanceResponse) bool {
+				return r.LifecycleState == core.InstanceLifecycleStateStopped
+			})
+		if !stopped {
+			if last.LifecycleState == core.InstanceLifecycleStateTerminated {
+				return fmt.Errorf("实例在等待停止期间被终止")
 			}
-			instResp, err := client.GetInstance(timeoutCtx, core.GetInstanceRequest{InstanceId: instance.Id})
-			if err != nil {
-				return fmt.Errorf("failed to get instance status: %w", err)
-			}
-			if instResp.LifecycleState == core.InstanceLifecycleStateStopped {
-				break
-			}
-			if instResp.LifecycleState == core.InstanceLifecycleStateTerminated {
-				return fmt.Errorf("instance was terminated unexpectedly")
-			}
-			time.Sleep(3 * time.Second)
+			return instanceWaitFailure("等待实例停止超时", last.LifecycleState, lastErr)
 		}
 	} else if instance.LifecycleState != core.InstanceLifecycleStateStopped {
 		return fmt.Errorf("instance is in %s state, cannot update config", instance.LifecycleState)
@@ -783,12 +909,28 @@ func (s *OCIService) UpdateInstanceShape(ctx context.Context, user *models.OciUs
 	}
 
 	if autoRestart && wasRunning {
-		_, err = client.InstanceAction(ctx, core.InstanceActionRequest{
+		// 必须等 OCI 回写 ShapeConfig 后再启动，否则可能以旧规格启动并让变更静默丢失。
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		last, applied, lastErr := waitForStateDetailed(waitCtx, 100, 3*time.Second,
+			func() (core.GetInstanceResponse, error) {
+				return client.GetInstance(waitCtx, core.GetInstanceRequest{InstanceId: instance.Id})
+			},
+			func(r core.GetInstanceResponse) bool {
+				return shapeConfigReached(r.ShapeConfig, ocpus, memoryInGBs)
+			})
+		if !applied {
+			if last.LifecycleState == core.InstanceLifecycleStateTerminated {
+				return fmt.Errorf("实例在等待规格生效期间被终止")
+			}
+			prefix := fmt.Sprintf("配置已提交，但等待规格生效超时（ShapeConfig 目标 %.2f OCPU / %.2f GB），实例未启动", ocpus, memoryInGBs)
+			return instanceWaitFailure(prefix, last.LifecycleState, lastErr)
+		}
+		if _, err := client.InstanceAction(ctx, core.InstanceActionRequest{
 			InstanceId: instance.Id,
 			Action:     core.InstanceActionActionStart,
-		})
-		if err != nil {
-			return fmt.Errorf("config updated but failed to restart instance: %w", err)
+		}); err != nil {
+			return fmt.Errorf("配置已更新、实例未启动，请手动启动: %w", err)
 		}
 	}
 
@@ -814,18 +956,45 @@ func (s *OCIService) UpdateBootVolume(ctx context.Context, user *models.OciUser,
 		return err
 	}
 	if resp.Id == nil {
-		return nil
+		return fmt.Errorf("更新引导卷失败: 响应缺少 OCID")
 	}
 
-	// 调整是异步的：等待卷回到 AVAILABLE 且新容量生效，避免调用方刷新后仍读到旧容量。
-	waitForState(ctx, 20, time.Second,
+	// 调整是异步的：最多等待 5 分钟回到 AVAILABLE 且容量已生效；VPU 回写较慢，不作为失败条件。
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	last, applied, lastErr := waitForStateDetailed(waitCtx, 100, 3*time.Second,
 		func() (core.GetBootVolumeResponse, error) {
-			return client.GetBootVolume(ctx, core.GetBootVolumeRequest{BootVolumeId: resp.Id})
+			return client.GetBootVolume(waitCtx, core.GetBootVolumeRequest{BootVolumeId: resp.Id})
 		},
 		func(r core.GetBootVolumeResponse) bool {
 			return r.LifecycleState == core.BootVolumeLifecycleStateAvailable &&
 				r.SizeInGBs != nil && *r.SizeInGBs == sizeInGBs
 		})
+	if applied {
+		return nil
+	}
+
+	switch last.LifecycleState {
+	case core.BootVolumeLifecycleStateFaulty,
+		core.BootVolumeLifecycleStateTerminating,
+		core.BootVolumeLifecycleStateTerminated:
+		return fmt.Errorf("引导卷状态异常（%s），扩容可能未成功，请检查卷状态", last.LifecycleState)
+	}
+
+	if last.LifecycleState == "" {
+		if lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) && !errors.Is(lastErr, context.Canceled) {
+			return fmt.Errorf("查询引导卷状态失败，无法确认扩容结果: %w", lastErr)
+		}
+		log.Printf("UpdateBootVolume: 扩容已提交，但尚未获得引导卷状态，将在后台继续生效（目标 %d GB）", sizeInGBs)
+		return nil
+	}
+	// 最后一次查询明确失败（非超时/取消）时仍返回错误，避免把权限/404 伪装成成功。
+	if lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) && !errors.Is(lastErr, context.Canceled) {
+		return fmt.Errorf("查询引导卷状态失败，无法确认扩容结果: %w", lastErr)
+	}
+
+	// 请求已被 OCI 受理，容量最终会生效；超时不应报错，避免用户重试相同变更。
+	log.Printf("UpdateBootVolume: 扩容已提交但尚未生效（当前状态 %s，目标 %d GB），不视为失败", last.LifecycleState, sizeInGBs)
 	return nil
 }
 

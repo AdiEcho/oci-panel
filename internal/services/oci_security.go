@@ -269,20 +269,7 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		return nil
 	}
 
-	// 1. 清空路由表规则
-	if vcn.DefaultRouteTableId != nil {
-		_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
-			RtId: vcn.DefaultRouteTableId,
-			UpdateRouteTableDetails: core.UpdateRouteTableDetails{
-				RouteRules: []core.RouteRule{},
-			},
-		})
-		if err != nil && !isNotFoundError(err) {
-			return fmt.Errorf("failed to clear route table: %w", err)
-		}
-	}
-
-	// 2. 删除所有子网（删除是异步的，最后统一重试等 VCN 删除受理）
+	// 1. 删除所有子网（删除是异步的，最后统一重试等 VCN 删除受理）
 	subnetsResp, err := vnClient.ListSubnets(ctx, core.ListSubnetsRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
@@ -297,7 +284,7 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		}
 	}
 
-	// 3. 删除Internet网关
+	// 2. 删除Internet网关
 	igwsResp, err := vnClient.ListInternetGateways(ctx, core.ListInternetGatewaysRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
@@ -311,7 +298,7 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		}
 	}
 
-	// 4. 删除NAT网关
+	// 3. 删除NAT网关
 	natGwsResp, err := vnClient.ListNatGateways(ctx, core.ListNatGatewaysRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
@@ -325,7 +312,7 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		}
 	}
 
-	// 5. 删除服务网关
+	// 4. 删除服务网关
 	sgwsResp, err := vnClient.ListServiceGateways(ctx, core.ListServiceGatewaysRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
@@ -339,7 +326,7 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		}
 	}
 
-	// 6. 删除网络安全组
+	// 5. 删除网络安全组
 	nsgsResp, err := vnClient.ListNetworkSecurityGroups(ctx, core.ListNetworkSecurityGroupsRequest{
 		CompartmentId: vcn.CompartmentId,
 		VcnId:         &vcnId,
@@ -360,6 +347,19 @@ func (s *OCIService) DeleteVcn(ctx context.Context, user *models.OciUser, vcnId 
 		}
 		if _, err := vnClient.DeleteNetworkSecurityGroup(ctx, core.DeleteNetworkSecurityGroupRequest{NetworkSecurityGroupId: nsgID}); err != nil && !isNotFoundError(err) {
 			return fmt.Errorf("删除网络安全组失败: %w", err)
+		}
+	}
+
+	// 6. 清空默认路由表：必须放在所有关联资源删除之后，避免删除过程中路由依赖提前失效。
+	if vcn.DefaultRouteTableId != nil {
+		_, err = vnClient.UpdateRouteTable(ctx, core.UpdateRouteTableRequest{
+			RtId: vcn.DefaultRouteTableId,
+			UpdateRouteTableDetails: core.UpdateRouteTableDetails{
+				RouteRules: []core.RouteRule{},
+			},
+		})
+		if err != nil && !isNotFoundError(err) {
+			return fmt.Errorf("failed to clear route table: %w", err)
 		}
 	}
 

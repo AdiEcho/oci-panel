@@ -11,6 +11,7 @@ import (
 
 	"github.com/adiecho/oci-panel/internal/database"
 	"github.com/adiecho/oci-panel/internal/models"
+	"github.com/oracle/oci-go-sdk/v65/networkloadbalancer"
 )
 
 type mockServiceError struct {
@@ -225,10 +226,78 @@ func TestReset500MbpsStatus(t *testing.T) {
 		t.Errorf("expected success resetting failed binding, got %v", err)
 	}
 
-	// 验证记录已删除
-	var check models.Bandwidth500Binding
-	if err := database.GetDB().Where("instance_id = ?", "inst-failed").First(&check).Error; err == nil {
-		t.Error("expected binding to be deleted after reset")
+	// 5. 中间状态超过租约（模拟进程中断）时允许重置，避免永久卡死
+	bindingStale := models.Bandwidth500Binding{
+		ID:         "b-4",
+		InstanceID: "inst-stale-enabling",
+		Status:     StatusEnabling,
+	}
+	database.GetDB().Create(&bindingStale)
+	database.GetDB().Model(&bindingStale).UpdateColumn("updated_at", time.Now().Add(-time.Hour))
+	if err := bwService.Reset500MbpsStatus(context.Background(), user, "inst-stale-enabling"); err != nil {
+		t.Errorf("expected stale enabling binding to be resettable, got %v", err)
+	}
+	var staleCheck models.Bandwidth500Binding
+	if err := database.GetDB().Where("instance_id = ?", "inst-stale-enabling").First(&staleCheck).Error; err == nil {
+		t.Error("expected stale enabling binding to be deleted after reset")
+	}
+}
+
+func TestIsBandwidth500BindingStale(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name    string
+		binding models.Bandwidth500Binding
+		want    bool
+	}{
+		{name: "fresh enabling", binding: models.Bandwidth500Binding{Status: StatusEnabling, UpdatedAt: now.Add(-time.Minute)}, want: false},
+		{name: "expired enabling", binding: models.Bandwidth500Binding{Status: StatusEnabling, UpdatedAt: now.Add(-bandwidth500StaleAfter - time.Second)}, want: true},
+		{name: "expired disabling", binding: models.Bandwidth500Binding{Status: StatusDisabling, UpdatedAt: now.Add(-bandwidth500StaleAfter - time.Second)}, want: true},
+		{name: "expired migrating", binding: models.Bandwidth500Binding{Status: StatusMigrating, UpdatedAt: now.Add(-bandwidth500StaleAfter - time.Second)}, want: true},
+		{name: "expired enabled is not an in-progress lease", binding: models.Bandwidth500Binding{Status: StatusEnabled, UpdatedAt: now.Add(-time.Hour)}, want: false},
+		{name: "zero updated time is stale", binding: models.Bandwidth500Binding{Status: StatusEnabling}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isBandwidth500BindingStale(&tt.binding, now); got != tt.want {
+				t.Fatalf("isBandwidth500BindingStale() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeBandwidth500SSHPort(t *testing.T) {
+	tests := []struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: 22},
+		{in: -1, want: 22},
+		{in: 70000, want: 22},
+		{in: 22, want: 22},
+		{in: 2202, want: 2202},
+	}
+	for _, tt := range tests {
+		if got := normalizeBandwidth500SSHPort(tt.in); got != tt.want {
+			t.Errorf("normalizeBandwidth500SSHPort(%d) = %d, want %d", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestFormatWorkRequestErrorDetails(t *testing.T) {
+	code := "LimitExceeded"
+	message := "max-nlb-flexible-count exceeded"
+	onlyMessage := "backend set is in use"
+	items := []networkloadbalancer.WorkRequestError{
+		{Code: &code, Message: &message},
+		{},
+		{Message: &onlyMessage},
+		{Code: &code, Message: &message},
+	}
+	got := formatWorkRequestErrorDetails(items, 3)
+	want := "LimitExceeded: max-nlb-flexible-count exceeded; backend set is in use; LimitExceeded: max-nlb-flexible-count exceeded"
+	if got != want {
+		t.Fatalf("formatWorkRequestErrorDetails() = %q, want %q", got, want)
 	}
 }
 
@@ -286,6 +355,38 @@ func TestNlbPoolAssignmentLifecycle(t *testing.T) {
 	bwService.deletePoolRecord("nlb-1")
 	if err := database.GetDB().Where("nlb_id = ?", "nlb-1").First(&pool).Error; err == nil {
 		t.Error("expected pool record deleted")
+	}
+}
+
+func TestCleanupForInstanceRetainsBindingOnCloudFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_cleanup_retain.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("failed to init db: %v", err)
+	}
+
+	binding := models.Bandwidth500Binding{
+		ID:         "b-cleanup",
+		InstanceID: "inst-cleanup",
+		NlbID:      "nlb-1",
+		Mode:       ModeDedicated,
+		Status:     StatusEnabled,
+	}
+	database.GetDB().Create(&binding)
+
+	service := &Bandwidth500Service{} // ociService 未初始化，模拟云端清理不可用
+	if err := service.CleanupForInstance(context.Background(), &models.OciUser{ID: "user-1"}, "inst-cleanup"); err == nil {
+		t.Fatal("expected cleanup error when OCI service is unavailable")
+	}
+
+	var got models.Bandwidth500Binding
+	if err := database.GetDB().Where("instance_id = ?", "inst-cleanup").First(&got).Error; err != nil {
+		t.Fatalf("binding must be retained on cleanup failure, got %v", err)
+	}
+	if got.Status != StatusRepairRequired {
+		t.Fatalf("status = %s, want %s", got.Status, StatusRepairRequired)
+	}
+	if !strings.Contains(got.LastError, "OCI service") {
+		t.Fatalf("last error should explain cloud cleanup failure, got %q", got.LastError)
 	}
 }
 
