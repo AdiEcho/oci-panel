@@ -82,8 +82,8 @@ const quickActions = [
         v-for="(card, index) in statsCards"
         :key="card.key"
         v-motion
-        :initial="{ opacity: 0, y: 20, scale: 0.95 }"
-        :enter="{ opacity: 1, y: 0, scale: 1, transition: { delay: 100 + index * 100 } }"
+        :initial="{ opacity: 0, y: 20 }"
+        :enter="{ opacity: 1, y: 0, transition: { delay: 80 + index * 80 } }"
         class="group relative overflow-hidden border-border/50 hover:border-primary/50 transition-all duration-300"
       >
         <!-- Background Gradient -->
@@ -124,7 +124,7 @@ const quickActions = [
     <Card
       v-motion
       :initial="{ opacity: 0, y: 20 }"
-      :enter="{ opacity: 1, y: 0, transition: { delay: 300 } }"
+      :enter="{ opacity: 1, y: 0, transition: { delay: 260 } }"
       class="border-border/50"
     >
       <CardHeader>
@@ -140,7 +140,7 @@ const quickActions = [
             :key="action.title"
             v-motion
             :initial="{ opacity: 0, x: -20 }"
-            :enter="{ opacity: 1, x: 0, transition: { delay: 400 + index * 100 } }"
+            :enter="{ opacity: 1, x: 0, transition: { delay: 340 + index * 80 } }"
             class="h-auto py-4 px-6 rounded-lg border border-border/50 bg-card/50 hover:bg-secondary/50 hover:border-primary/30 transition-all duration-300 group text-left"
             @click="router.push(action.path)"
           >
@@ -190,7 +190,7 @@ const quickActions = [
       <Card
         v-motion
         :initial="{ opacity: 0, y: 20 }"
-        :enter="{ opacity: 1, y: 0, transition: { delay: 600 } }"
+        :enter="{ opacity: 1, y: 0, transition: { delay: 580 } }"
         class="border-border/50"
       >
         <CardContent class="p-6">
@@ -209,7 +209,7 @@ const quickActions = [
       <Card
         v-motion
         :initial="{ opacity: 0, y: 20 }"
-        :enter="{ opacity: 1, y: 0, transition: { delay: 700 } }"
+        :enter="{ opacity: 1, y: 0, transition: { delay: 660 } }"
         class="border-border/50"
       >
         <CardContent class="p-6">

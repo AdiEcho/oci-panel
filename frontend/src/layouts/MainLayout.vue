@@ -70,16 +70,10 @@ const handleLogout = () => {
 }
 
 const sidebarRef = ref<HTMLElement>()
-const mainRef = ref<HTMLElement>()
 
 useMotion(sidebarRef, {
   initial: { x: -260 },
   enter: { x: 0, transition: { duration: 400, ease: [0.16, 1, 0.3, 1] } }
-})
-
-useMotion(mainRef, {
-  initial: { opacity: 0, scale: 0.98 },
-  enter: { opacity: 1, scale: 1, transition: { delay: 200, duration: 400 } }
 })
 
 const isActivePath = (path: string) => {
@@ -175,7 +169,7 @@ const isActivePath = (path: string) => {
     </Transition>
 
     <!-- Main Content -->
-    <div ref="mainRef" class="flex-1 flex flex-col overflow-hidden">
+    <div class="flex-1 flex flex-col overflow-hidden">
       <!-- Topbar -->
       <header class="h-16 border-b border-border/50 flex items-center justify-between px-6 glass">
         <div class="flex items-center gap-4">
@@ -200,9 +194,9 @@ const isActivePath = (path: string) => {
       <main class="flex-1 overflow-y-auto p-6">
         <router-view v-slot="{ Component }">
           <Transition
-            enter-active-class="transition-all duration-300"
-            leave-active-class="transition-all duration-200"
-            enter-from-class="opacity-0 translate-y-4"
+            enter-active-class="transition-all duration-200"
+            leave-active-class="transition-all duration-150"
+            enter-from-class="opacity-0 translate-y-2"
             leave-to-class="opacity-0"
             mode="out-in"
           >
