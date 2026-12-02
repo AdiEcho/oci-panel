@@ -124,8 +124,30 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
 		return
 	}
-	if _, err := util.KeyFilePath(req.OciKeyPath); err != nil {
+	keyFilePath, err := util.KeyFilePath(req.OciKeyPath)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "Invalid private key filename"))
+		return
+	}
+
+	req.OciTenantID = strings.TrimSpace(req.OciTenantID)
+	req.OciUserID = strings.TrimSpace(req.OciUserID)
+	req.OciFingerprint = strings.TrimSpace(req.OciFingerprint)
+	req.OciRegion = strings.TrimSpace(req.OciRegion)
+
+	// 本地先比对私钥指纹，避免把“指纹与密钥不匹配”误报成远端 401。
+	keyBytes, err := os.ReadFile(keyFilePath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "凭据校验失败: 无法读取私钥文件"))
+		return
+	}
+	computedFingerprint, err := util.FingerprintFromPrivateKeyPEM(keyBytes)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "凭据校验失败: "+err.Error()))
+		return
+	}
+	if !util.SameFingerprint(computedFingerprint, req.OciFingerprint) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, fmt.Sprintf("凭据校验失败: 指纹与私钥不匹配，该私钥的指纹为 %s", computedFingerprint)))
 		return
 	}
 
@@ -160,7 +182,11 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 	ctx := context.Background()
 	tenantInfo, err := oc.ociService.GetTenantInfo(ctx, &user)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "凭据校验失败: "+err.Error()))
+		msg := "凭据校验失败: " + err.Error()
+		if strings.Contains(err.Error(), "Status Code: 401") {
+			msg += "（指纹已与私钥匹配，请确认该公钥仍绑定在此用户上，且服务器时间偏差不超过 5 分钟）"
+		}
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, msg))
 		return
 	}
 	if tenantInfo == nil {
