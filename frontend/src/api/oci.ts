@@ -70,12 +70,15 @@ export interface ElbPoolItem {
   compartmentId?: string
   mode: string // shared-ports, dedicated
   origin?: string // created, adopted, borrowed
-  status: string // available, assigned, missing, failed
+  status: string // available, assigned, missing, failed, provisioning
   instanceId?: string
   instanceName?: string
   memberCount?: number
+  ownerMissing?: boolean
   canDelete: boolean
   canAssign: boolean
+  canClaimDedicated?: boolean
+  canReclaim?: boolean
   lastError?: string
   createdAt?: string
   observedAt?: string
@@ -298,7 +301,8 @@ export const ociApi = {
   elbList: (configId: string) => post<ElbPoolItem[]>('/oci/elb/list', { configId }),
   elbCreate: (req: { configId: string; vcnId: string; subnetId?: string; nlbName?: string }) =>
     post<ElbPoolItem>('/oci/elb/create', req),
-  elbDelete: (req: { configId: string; nlbId: string }) => post('/oci/elb/delete', req)
+  elbDelete: (req: { configId: string; nlbId: string }) => post('/oci/elb/delete', req),
+  elbReclaim: (req: { configId: string; nlbId: string }) => post('/oci/elb/reclaim', req)
 }
 
 /** VCN 安全规则相关接口（独立分组）。 */

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { Loader2, AlertTriangle, Settings, HardDrive, Globe, Wrench, Zap, Info, ShieldCheck, Layers } from '@lucide/vue'
 import { instanceApi, ociApi } from '@/api'
 import { toast } from '@/composables/useToast'
@@ -47,7 +47,8 @@ const form = reactive({
 
 const bwForm = reactive({
   mode: 'shared-ports', // 默认推荐共享模式以规避配额限制
-  nlbId: '', // 可选：指定配置详情中预建的 ELB
+  nlbId: '', // 可选：指定配置详情中预建的共享 ELB
+  dedicatedNlbId: '', // 可选：独享模式下指定一台无存活归属的独享 ELB
   listenPort: 2202,
   backendPort: 22,
   sshPort: 22,
@@ -70,16 +71,34 @@ const loadElbOptions = async (userId: string, instanceId: string) => {
     const res = await ociApi.elbList(userId)
     if (reqId !== elbRequestId) return // 已切换到其它实例，丢弃过期响应
     elbOptions.value = (res.data || []).filter(
-      p => p.status !== 'failed' && (p.canAssign || p.instanceId === instanceId)
+      p =>
+        p.status !== 'failed' &&
+        (p.canAssign || p.canClaimDedicated || (p.instanceId && p.instanceId === instanceId))
     )
     const current = elbOptions.value.find(p => p.instanceId === instanceId)
-    if (current && !bwForm.nlbId) bwForm.nlbId = current.nlbId
+    if (current) {
+      if (current.mode === 'dedicated') {
+        if (!bwForm.dedicatedNlbId) bwForm.dedicatedNlbId = current.nlbId
+      } else if (!bwForm.nlbId) {
+        bwForm.nlbId = current.nlbId
+      }
+    }
   } catch {
     if (reqId === elbRequestId) elbOptions.value = []
   } finally {
     if (reqId === elbRequestId) elbLoading.value = false
   }
 }
+
+// 独享模式可选的 ELB：无存活归属的独享 ELB，以及已分给当前实例的那台
+const dedicatedElbOptions = computed(() =>
+  elbOptions.value.filter(
+    p => p.mode === 'dedicated' && (p.canClaimDedicated || p.instanceId === props.instance?.id)
+  )
+)
+
+// 共享模式可选的 ELB：待分配项 + 已分给当前实例的；独享孤儿选中后会在开启时自动转为共享池
+const sharedElbOptions = computed(() => elbOptions.value)
 
 const fetchBwPlan = async (userId: string, instanceId: string) => {
   if (!userId || !instanceId) return
@@ -90,7 +109,7 @@ const fetchBwPlan = async (userId: string, instanceId: string) => {
       instanceId,
       mode: bwForm.mode,
       sshPort: bwForm.sshPort || 22,
-      nlbId: bwForm.mode === 'shared-ports' ? bwForm.nlbId || undefined : undefined,
+      nlbId: bwForm.mode === 'shared-ports' ? bwForm.nlbId || undefined : bwForm.dedicatedNlbId || undefined,
       mappings:
         bwForm.mode === 'shared-ports'
           ? [
@@ -159,6 +178,7 @@ watch(
       form.autoRestart = false
 
       bwForm.nlbId = ''
+      bwForm.dedicatedNlbId = ''
       elbOptions.value = []
       if (userId && instanceId) {
         fetchBwStatus(userId as string, instanceId as string)
@@ -169,6 +189,7 @@ watch(
       bwPlan.value = null
       bwLoading.value = false
       bwForm.nlbId = ''
+      bwForm.dedicatedNlbId = ''
       elbOptions.value = []
     }
   },
@@ -384,7 +405,7 @@ const enable500Mbps = async () => {
     !confirm(
       bwForm.mode === 'shared-ports'
         ? `将通过共享 NLB${bwForm.nlbId ? `（${elbOptions.value.find(p => p.nlbId === bwForm.nlbId)?.nlbName || bwForm.nlbId}）` : ''}（监听端口 ${bwForm.listenPort} -> 后端 ${bwForm.backendPort}）及 NAT 网关开启 500Mbps，复用现有 NLB 避免配额超限，确定继续吗？`
-        : '此操作将创建独享 NAT 网关和网络负载均衡器（占用 1 个 NLB 配额）来实现 500Mbps 下行带宽。确定继续吗？'
+        : `此操作将${bwForm.dedicatedNlbId ? '复用选中的独享 ELB' : '创建独享 NAT 网关和网络负载均衡器（占用 1 个 NLB 配额）'}来实现 500Mbps 下行带宽。确定继续吗？`
     )
   )
     return
@@ -417,7 +438,7 @@ const enable500Mbps = async () => {
       sshPort: bwForm.sshPort || 22,
       mode: bwForm.mode,
       mappings,
-      nlbId: bwForm.mode === 'shared-ports' ? bwForm.nlbId || undefined : undefined
+      nlbId: bwForm.mode === 'shared-ports' ? bwForm.nlbId || undefined : bwForm.dedicatedNlbId || undefined
     })
     toast.info('500Mbps 开启任务已提交，正在等待 OCI 云端配置生效...')
     await pollBwStatusUntilSettled(props.userId, props.instance.id, 'enable', baselineOperationId)
@@ -942,14 +963,36 @@ const resetBwStatus = async () => {
             </label>
             <Select v-model="bwForm.nlbId" :disabled="elbLoading">
               <option value="">自动选择 / 新建共享 ELB</option>
-              <option v-for="elb in elbOptions" :key="elb.nlbId" :value="elb.nlbId">
+              <option v-for="elb in sharedElbOptions" :key="elb.nlbId" :value="elb.nlbId">
                 {{ elb.nlbName || elb.nlbId }}
                 {{ elb.accessIp ? `(${elb.accessIp})` : '' }}
-                {{ elb.instanceId === props.instance?.id ? '- 当前实例' : '- 待分配' }}
+                {{ elb.instanceId === props.instance?.id ? '- 当前实例' : elb.mode === 'dedicated' ? '- 独享（开启时转为共享）' : '- 待分配' }}
               </option>
             </Select>
             <span class="text-[10px] text-muted-foreground block">
               可先在配置详情「500Mbps ELB」卡片预建；留空则沿用自动复用/新建逻辑。
+            </span>
+          </div>
+
+          <!-- 独享模式：可占用一台原归属已失效的独享 ELB，避免重复占用配额 -->
+          <div
+            v-if="bwForm.mode === 'dedicated'"
+            class="p-3 bg-background/50 rounded-lg border border-border/60 space-y-1.5"
+          >
+            <label class="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Layers class="w-3.5 h-3.5" />
+              使用的独享 ELB
+            </label>
+            <Select v-model="bwForm.dedicatedNlbId" :disabled="elbLoading">
+              <option value="">自动新建独享 ELB（占用 1 个配额）</option>
+              <option v-for="elb in dedicatedElbOptions" :key="elb.nlbId" :value="elb.nlbId">
+                {{ elb.nlbName || elb.nlbId }}
+                {{ elb.accessIp ? `(${elb.accessIp})` : '' }}
+                {{ elb.instanceId === props.instance?.id ? '- 当前实例' : '- 原归属已失效，可重新占用' }}
+              </option>
+            </Select>
+            <span class="text-[10px] text-muted-foreground block">
+              选择后会复用该 ELB 的公网 IP 与配额，仅把全端口后端改为当前实例；留空则新建。
             </span>
           </div>
 

@@ -404,3 +404,66 @@ func TestWithinPoolGrace(t *testing.T) {
 		t.Error("expected zero time to be out of grace")
 	}
 }
+
+func TestMemberBreakdownIgnoresDeletedInstances(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_elb_members.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("failed to init db: %v", err)
+	}
+	service := &Bandwidth500Service{}
+	user := &models.OciUser{ID: "user-1"}
+
+	rows := []models.Bandwidth500Binding{
+		{ID: "b-alive", InstanceID: "inst-alive", UserID: user.ID, NlbID: "nlb-x", Status: StatusEnabled},
+		{ID: "b-gone", InstanceID: "inst-gone", UserID: user.ID, NlbID: "nlb-x", Status: StatusEnabled},
+		{ID: "b-repair", InstanceID: "inst-repair", UserID: user.ID, NlbID: "nlb-x", Status: StatusRepairRequired},
+		{ID: "b-disabled", InstanceID: "inst-disabled", UserID: user.ID, NlbID: "nlb-x", Status: StatusDisabled},
+	}
+	for i := range rows {
+		if err := database.GetDB().Create(&rows[i]).Error; err != nil {
+			t.Fatalf("seed binding: %v", err)
+		}
+	}
+
+	live := newInstanceLiveness(service, user)
+	live.cache["inst-alive"] = true
+	live.cache["inst-gone"] = false
+	live.cache["inst-repair"] = false
+	live.cache["inst-disabled"] = false
+
+	aliveCount, dead := service.memberBreakdown("nlb-x", live)
+	if aliveCount != 1 {
+		t.Fatalf("aliveCount = %d, want 1", aliveCount)
+	}
+	if len(dead) != 2 {
+		t.Fatalf("dead = %d, want 2 (enabled + repair_required)", len(dead))
+	}
+
+	if got := service.purgeDeadBindings(user, "nlb-x", live); len(got) != 2 {
+		t.Fatalf("purged = %d, want 2", len(got))
+	}
+	var remain []models.Bandwidth500Binding
+	if err := database.GetDB().Where("nlb_id = ?", "nlb-x").Find(&remain).Error; err != nil {
+		t.Fatalf("query remaining: %v", err)
+	}
+	if len(remain) != 2 {
+		t.Fatalf("remaining bindings = %d, want 2 (alive + disabled)", len(remain))
+	}
+}
+
+func TestInstanceLivenessCachesResult(t *testing.T) {
+	live := newInstanceLiveness(&Bandwidth500Service{}, &models.OciUser{ID: "user-1"})
+	live.cache["inst-gone"] = false
+	if live.alive("inst-gone") {
+		t.Fatal("cached dead instance must stay dead")
+	}
+	if live.alive("") {
+		t.Fatal("empty instance id must not be alive")
+	}
+	if !live.alive("inst-unknown") {
+		t.Fatal("liveness without OCI access must stay conservative")
+	}
+	if v, ok := live.cache["inst-unknown"]; !ok || !v {
+		t.Fatal("liveness result should be cached")
+	}
+}

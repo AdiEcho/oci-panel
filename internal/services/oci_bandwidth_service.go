@@ -866,6 +866,34 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 
 		var otherManagedDedicatedNlb *networkloadbalancer.NetworkLoadBalancerSummary
 		var otherInstanceID string
+		// 实例存活缓存：用来识别「标签还指着已删除实例」的独享 ELB
+		live := newInstanceLiveness(s, user)
+
+		// 独享模式指定了 ELB：校验是否确实无存活归属，可则直接占用
+		if req.Mode == ModeDedicated && req.NLBID != "" {
+			detail, dErr := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, req.NLBID, vcnID)
+			switch {
+			case dErr != nil:
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("指定的 ELB 不可用: %v", dErr))
+			case detail.FreeformTags == nil || detail.FreeformTags[tagManagedKey] != tagManagedVal || detail.FreeformTags[tagFeatureKey] != tagFeatureVal:
+				resp.Warnings = append(resp.Warnings, "指定的 ELB 不是由面板创建或纳管的负载均衡器")
+			case detail.FreeformTags[tagModeKey] == ModeSharedPorts:
+				resp.Warnings = append(resp.Warnings, "指定的 ELB 属于共享端口池，请切换到「共享端口」模式")
+			default:
+				owner := detail.FreeformTags[tagInstanceKey]
+				aliveCount, _ := s.memberBreakdown(req.NLBID, live)
+				if aliveCount > 0 || (owner != "" && owner != req.InstanceID && live.alive(owner)) {
+					resp.Warnings = append(resp.Warnings, "指定的 ELB 仍被其它存活实例占用")
+				} else {
+					resp.CanReuseNlb = true
+					resp.NlbID = req.NLBID
+					resp.NlbAccessIP = getPublicIPFromNlbAddresses(detail.IpAddresses)
+					if owner == "" || !live.alive(owner) {
+						resp.Warnings = append(resp.Warnings, "该 ELB 的原归属实例已不存在，开启时将直接重新分配")
+					}
+				}
+			}
+		}
 
 		// 若已预建/指定了 ELB 池，优先按它生成计划
 		if req.Mode == ModeSharedPorts {
@@ -909,16 +937,29 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 						}
 					}
 					break
-				} else if tags[tagInstanceKey] != "" && tags[tagInstanceKey] != req.InstanceID {
-					nlbCopy := nlb
-					otherManagedDedicatedNlb = &nlbCopy
-					otherInstanceID = tags[tagInstanceKey]
+				} else if owner := tags[tagInstanceKey]; owner != "" && owner != req.InstanceID {
+					if req.Mode == ModeSharedPorts && !live.alive(owner) {
+						// 原归属实例已删：直接当作可回收的共享候选，而不是要求迁移
+						if nlb.Id != nil {
+							if aliveCount, _ := s.memberBreakdown(*nlb.Id, live); aliveCount == 0 {
+								resp.CanReuseNlb = true
+								resp.NlbID = *nlb.Id
+								resp.NlbAccessIP = getPublicIPFromNlbAddresses(nlb.IpAddresses)
+								resp.Warnings = append(resp.Warnings, fmt.Sprintf("ELB %s 的原归属实例已被删除，开启时将自动回收并转为共享池。", *nlb.Id))
+								break
+							}
+						}
+					} else {
+						nlbCopy := nlb
+						otherManagedDedicatedNlb = &nlbCopy
+						otherInstanceID = owner
+					}
 				}
 			}
 		}
 
 		if req.Mode == ModeDedicated {
-			if resp.ExistingNlbCount >= 1 {
+			if !resp.CanReuseNlb && resp.ExistingNlbCount >= 1 {
 				resp.QuotaRisk = true
 				resp.Warnings = append(resp.Warnings, "检测到当前区域/区间已存在运行中的 NLB。OCI 免费账户通常限制每个区域最多 1 个 NLB (max-nlb-flexible-count)，再次创建独享 NLB 将导致配额超限失败。强烈建议使用「共享端口」模式以复用现有 NLB。")
 			}
@@ -1155,8 +1196,8 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 			return "", recordFailure(err, "failed to ensure instance endpoints")
 		}
 	} else {
-		// 独享全端口模式
-		nlbID, publicIP, err = s.ensureDedicatedNlb(ctx, nlbClient, compartmentID, *vnic.SubnetId, req.InstanceID, privateIP, req.SSHPort)
+		// 独享全端口模式：可指定一台归属已失效的 ELB 直接占用，否则自动新建
+		nlbID, publicIP, err = s.ensureDedicatedNlb(ctx, user, vnClient, nlbClient, compartmentID, *vnic.SubnetId, vcnID, req.InstanceID, privateIP, req.NLBID, req.SSHPort)
 		if err != nil {
 			return "", recordFailure(err, "failed to ensure dedicated NLB")
 		}
@@ -1260,8 +1301,13 @@ func (s *Bandwidth500Service) ensureNatGateway(ctx context.Context, vnClient cor
 	return natID, false, nil
 }
 
-// ensureDedicatedNlb 确保独享全端口 NLB（幂等支持，若已存在且正常则复用）
-func (s *Bandwidth500Service) ensureDedicatedNlb(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, instanceID, privateIP string, sshPort int) (string, string, error) {
+// ensureDedicatedNlb 确保独享全端口 NLB（幂等支持，若已存在且正常则复用）。
+// preferredNlbID 非空时优先尝试占用指定的、已无存活归属的独享 ELB。
+func (s *Bandwidth500Service) ensureDedicatedNlb(ctx context.Context, user *models.OciUser, vnClient core.VirtualNetworkClient, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, vcnID, instanceID, privateIP, preferredNlbID string, sshPort int) (string, string, error) {
+	if preferredNlbID != "" {
+		return s.claimDedicatedNlb(ctx, user, vnClient, nlbClient, preferredNlbID, vcnID, instanceID, privateIP, sshPort)
+	}
+
 	// 查找是否已存在为该实例创建的受管 NLB。列表失败必须返回，
 	// 否则瞬时错误会被误判为「不存在」并重复创建第二个 NLB。
 	listResp, err := nlbClient.ListNetworkLoadBalancers(ctx, networkloadbalancer.ListNetworkLoadBalancersRequest{
@@ -1463,6 +1509,137 @@ func (s *Bandwidth500Service) ensureSharedNlb(ctx context.Context, user *models.
 	}
 
 	return nlbID, pubIP, nil
+}
+
+// claimDedicatedNlb 把一台已无存活归属的独享 ELB 重新指向目标实例。
+// 只校验并修改这台 NLB 自身：VCN 必须一致、必须有公网 IP、不能有存活成员，
+// 否则共享池/其他实例的流量会被截断。
+func (s *Bandwidth500Service) claimDedicatedNlb(ctx context.Context, user *models.OciUser, vnClient core.VirtualNetworkClient, nlbClient networkloadbalancer.NetworkLoadBalancerClient, nlbID, vcnID, instanceID, privateIP string, sshPort int) (string, string, error) {
+	detail, err := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, nlbID, vcnID)
+	if err != nil {
+		return "", "", err
+	}
+	tags := detail.FreeformTags
+	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
+		return "", "", fmt.Errorf("ELB %s 不是由面板创建或纳管的负载均衡器", nlbID)
+	}
+	if tags[tagModeKey] == ModeSharedPorts {
+		return "", "", fmt.Errorf("ELB %s 属于共享端口池，请在「共享端口」模式中选择", nlbID)
+	}
+
+	live := newInstanceLiveness(s, user)
+	aliveCount, dead := s.memberBreakdown(nlbID, live)
+	owner := tags[tagInstanceKey]
+	if aliveCount > 0 || (owner != "" && owner != instanceID && live.alive(owner)) {
+		return "", "", fmt.Errorf("ELB %s 仍被其它存活实例占用，不能直接占用", nlbID)
+	}
+
+	publicIP := getPublicIPFromNlbAddresses(detail.IpAddresses)
+	if publicIP == "" {
+		publicIP, err = s.waitForNlbActiveAndPublicIP(ctx, nlbClient, nlbID)
+		if err != nil {
+			return "", "", fmt.Errorf("ELB %s 暂无公网 IP，无法作为独享入口: %w", nlbID, err)
+		}
+	}
+
+	port := 0
+	weight := 1
+	isPreserveSource := true
+	isFailOpen := true
+	policy := string(networkloadbalancer.NetworkLoadBalancingPolicyTwoTuple)
+	checker := &networkloadbalancer.HealthCheckerDetails{
+		Protocol: networkloadbalancer.HealthCheckProtocolsTcp,
+		Port:     &sshPort,
+	}
+	backend := networkloadbalancer.BackendDetails{
+		IpAddress: &privateIP,
+		TargetId:  &instanceID,
+		Port:      &port,
+		Weight:    &weight,
+	}
+
+	updResp, err := nlbClient.UpdateBackendSet(ctx, networkloadbalancer.UpdateBackendSetRequest{
+		NetworkLoadBalancerId: &nlbID,
+		BackendSetName:        stringPtr("backend1"),
+		UpdateBackendSetDetails: networkloadbalancer.UpdateBackendSetDetails{
+			Policy:           &policy,
+			IsPreserveSource: &isPreserveSource,
+			IsFailOpen:       &isFailOpen,
+			HealthChecker:    checker,
+			Backends:         []networkloadbalancer.BackendDetails{backend},
+		},
+	})
+	if err != nil && !isNotFoundError(err) {
+		return "", "", ClassifyOCIError(err)
+	}
+	if err == nil {
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, updResp.OpcWorkRequestId); waitErr != nil {
+			return "", "", fmt.Errorf("更新独享后端失败: %w", waitErr)
+		}
+	} else {
+		// 历史 NLB 缺少 backend1/listener1 时补齐，保证全端口转发可用
+		bsResp, bsErr := nlbClient.CreateBackendSet(ctx, networkloadbalancer.CreateBackendSetRequest{
+			NetworkLoadBalancerId: &nlbID,
+			CreateBackendSetDetails: networkloadbalancer.CreateBackendSetDetails{
+				Name:             stringPtr("backend1"),
+				Policy:           networkloadbalancer.NetworkLoadBalancingPolicyTwoTuple,
+				IsPreserveSource: &isPreserveSource,
+				IsFailOpen:       &isFailOpen,
+				HealthChecker:    checker,
+				Backends:         []networkloadbalancer.BackendDetails{backend},
+			},
+		})
+		if bsErr != nil {
+			return "", "", fmt.Errorf("重建独享后端集失败: %w", ClassifyOCIError(bsErr))
+		}
+		if waitErr := s.waitForWorkRequest(ctx, nlbClient, bsResp.OpcWorkRequestId); waitErr != nil {
+			return "", "", fmt.Errorf("重建独享后端集未完成: %w", waitErr)
+		}
+
+		lsResp, lsErr := nlbClient.CreateListener(ctx, networkloadbalancer.CreateListenerRequest{
+			NetworkLoadBalancerId: &nlbID,
+			CreateListenerDetails: networkloadbalancer.CreateListenerDetails{
+				Name:                  stringPtr("listener1"),
+				DefaultBackendSetName: stringPtr("backend1"),
+				Protocol:              networkloadbalancer.ListenerProtocolsTcpAndUdp,
+				Port:                  &port,
+			},
+		})
+		if lsErr != nil && !isNotFoundError(lsErr) {
+			return "", "", fmt.Errorf("重建独享监听器失败: %w", ClassifyOCIError(lsErr))
+		}
+		if lsErr == nil {
+			if waitErr := s.waitForWorkRequest(ctx, nlbClient, lsResp.OpcWorkRequestId); waitErr != nil {
+				return "", "", fmt.Errorf("重建独享监听器未完成: %w", waitErr)
+			}
+		}
+	}
+
+	newTags := managedNlbFreeformTags(instanceID)
+	newTags[tagFeatureKey] = tagFeatureVal
+	newTags[tagModeKey] = ModeDedicated
+	for _, b := range dead {
+		if err := s.removeInstanceEndpoints(ctx, nlbClient, nlbID, b.InstanceID); err != nil {
+			log.Printf("claimDedicatedNlb: 清理实例 %s 残留端点失败（继续）: %v", b.InstanceID, err)
+		}
+		_ = database.GetDB().Where("id = ?", b.ID).Delete(&models.Bandwidth500Binding{}).Error
+	}
+	tagResp, err := nlbClient.UpdateNetworkLoadBalancer(ctx, networkloadbalancer.UpdateNetworkLoadBalancerRequest{
+		NetworkLoadBalancerId: &nlbID,
+		UpdateNetworkLoadBalancerDetails: networkloadbalancer.UpdateNetworkLoadBalancerDetails{
+			FreeformTags: newTags,
+		},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("写入 ELB 归属标签失败: %w", ClassifyOCIError(err))
+	}
+	if err := s.waitForWorkRequest(ctx, nlbClient, tagResp.OpcWorkRequestId); err != nil {
+		return "", "", fmt.Errorf("写入 ELB 归属标签未完成: %w", err)
+	}
+
+	// 已被实例独占，旧的池记录不再适用
+	s.deletePoolRecord(nlbID)
+	return nlbID, publicIP, nil
 }
 
 // ensureInstanceEndpoints 为共享 NLB 创建指定实例的 BackendSet 与 Listener

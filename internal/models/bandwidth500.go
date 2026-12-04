@@ -100,25 +100,28 @@ type Bandwidth500Pool struct {
 
 // Bandwidth500PoolView 是提供给配置详情卡片的 ELB 视图（合并数据库记录与云端实时状态）
 type Bandwidth500PoolView struct {
-	ID            string `json:"id"`
-	NlbID         string `json:"nlbId"`
-	NlbName       string `json:"nlbName"`
-	AccessIP      string `json:"accessIp,omitempty"`
-	VcnID         string `json:"vcnId"`
-	VcnName       string `json:"vcnName,omitempty"`
-	SubnetID      string `json:"subnetId,omitempty"`
-	CompartmentID string `json:"compartmentId,omitempty"`
-	Mode          string `json:"mode"`
-	Origin        string `json:"origin"`
-	Status        string `json:"status"` // available, assigned, missing, failed
-	InstanceID    string `json:"instanceId,omitempty"`
-	InstanceName  string `json:"instanceName,omitempty"`
-	MemberCount   int    `json:"memberCount"`
-	CanDelete     bool   `json:"canDelete"`
-	CanAssign     bool   `json:"canAssign"`
-	LastError     string `json:"lastError,omitempty"`
-	CreatedAt     string `json:"createdAt,omitempty"`
-	ObservedAt    string `json:"observedAt,omitempty"`
+	ID                string `json:"id"`
+	NlbID             string `json:"nlbId"`
+	NlbName           string `json:"nlbName"`
+	AccessIP          string `json:"accessIp,omitempty"`
+	VcnID             string `json:"vcnId"`
+	VcnName           string `json:"vcnName,omitempty"`
+	SubnetID          string `json:"subnetId,omitempty"`
+	CompartmentID     string `json:"compartmentId,omitempty"`
+	Mode              string `json:"mode"` // shared-ports, dedicated
+	Origin            string `json:"origin"`
+	Status            string `json:"status"` // available, assigned, missing, failed, provisioning
+	InstanceID        string `json:"instanceId,omitempty"`
+	InstanceName      string `json:"instanceName,omitempty"`
+	MemberCount       int    `json:"memberCount"`
+	OwnerMissing      bool   `json:"ownerMissing,omitempty"` // 标签/绑定指向的实例已不存在
+	CanDelete         bool   `json:"canDelete"`
+	CanAssign         bool   `json:"canAssign"`
+	CanClaimDedicated bool   `json:"canClaimDedicated"` // 可在「独享全端口」模式中直接占用
+	CanReclaim        bool   `json:"canReclaim"`        // 可回收：清理已消失实例的归属与残留
+	LastError         string `json:"lastError,omitempty"`
+	CreatedAt         string `json:"createdAt,omitempty"`
+	ObservedAt        string `json:"observedAt,omitempty"`
 }
 
 // Bandwidth500Summary 用于在实例列表与详情中统一呈现 500Mbps 状态及访问入口

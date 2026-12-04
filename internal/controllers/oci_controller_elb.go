@@ -95,3 +95,30 @@ func (oc *OciController) DeleteElbPool(c *gin.Context) {
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "ELB 已删除"))
 }
+
+type ReclaimElbPoolRequest struct {
+	ConfigID string `json:"configId" binding:"required"`
+	NlbId    string `json:"nlbId" binding:"required"`
+}
+
+// ReclaimElbPool 回收归属实例已删除的 ELB：清理残留绑定与监听器，回到待分配状态
+func (oc *OciController) ReclaimElbPool(c *gin.Context) {
+	var req ReclaimElbPoolRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
+		return
+	}
+
+	user, ok := oc.loadUser(c, req.ConfigID)
+	if !ok {
+		return
+	}
+
+	bwService := services.GetBandwidth500Service(oc.ociService)
+	if err := bwService.ReclaimNlbPool(context.Background(), &user, req.NlbId); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, err.Error()))
+		return
+	}
+
+	c.JSON(http.StatusOK, models.SuccessResponse(nil, "ELB 已回收，可重新分配"))
+}

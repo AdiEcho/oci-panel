@@ -89,6 +89,7 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			oci.POST("/elb/list", ociCtrl.ListElbPools)
 			oci.POST("/elb/create", ociCtrl.CreateElbPool)
 			oci.POST("/elb/delete", ociCtrl.DeleteElbPool)
+			oci.POST("/elb/reclaim", ociCtrl.ReclaimElbPool)
 			oci.POST("/tenant/info", ociCtrl.GetTenantInfo)
 			oci.POST("/tenant/updatePwdEx", ociCtrl.UpdatePasswordExpiry)
 			oci.POST("/tenant/updateUserInfo", ociCtrl.UpdateUserInfo)
