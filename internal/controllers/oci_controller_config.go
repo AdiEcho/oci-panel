@@ -20,9 +20,10 @@ import (
 // oci_controller_config.go — OCI 配置（账号凭据）的列表/增删改与 API 私钥上传。
 
 type UserPageRequest struct {
-	Page     int    `json:"page" binding:"required,min=1"`
-	PageSize int    `json:"pageSize" binding:"required,min=1,max=100"`
-	Username string `json:"username"`
+	Page     int     `json:"page" binding:"required,min=1"`
+	PageSize int     `json:"pageSize" binding:"required,min=1,max=100"`
+	Username string  `json:"username"`
+	GroupID  *string `json:"groupId"` // nil=全部分组，""=未分组，其余=指定分组
 }
 
 type UserPageResponse struct {
@@ -46,6 +47,14 @@ func (oc *OciController) UserPage(c *gin.Context) {
 	query := db.Model(&models.OciUser{})
 	if req.Username != "" {
 		query = query.Where("username LIKE ?", "%"+req.Username+"%")
+	}
+	// groupId 显式传入时按分组筛选；空字符串表示未分组（含历史 NULL 行）。
+	if req.GroupID != nil {
+		if *req.GroupID == "" {
+			query = query.Where("(group_id = '' OR group_id IS NULL)")
+		} else {
+			query = query.Where("group_id = ?", *req.GroupID)
+		}
 	}
 
 	query.Count(&total)
@@ -81,10 +90,15 @@ func (oc *OciController) UserPage(c *gin.Context) {
 
 	// 回填代理绑定信息，列表页直接展示每个配置使用的代理名称。
 	proxyIDs := make([]string, 0, len(users))
+	groupIDs := make([]string, 0, len(users))
 	for i, user := range users {
 		responseList[i].ProxyID = user.ProxyID
 		if user.ProxyID != "" {
 			proxyIDs = append(proxyIDs, user.ProxyID)
+		}
+		responseList[i].GroupID = user.GroupID
+		if user.GroupID != "" {
+			groupIDs = append(groupIDs, user.GroupID)
 		}
 	}
 	if len(proxyIDs) > 0 {
@@ -96,6 +110,17 @@ func (oc *OciController) UserPage(c *gin.Context) {
 		}
 		for i := range responseList {
 			responseList[i].ProxyName = names[responseList[i].ProxyID]
+		}
+	}
+	if len(groupIDs) > 0 {
+		var groups []models.OciConfigGroup
+		database.GetDB().Select("id", "name").Where("id IN ?", groupIDs).Find(&groups)
+		names := make(map[string]string, len(groups))
+		for _, g := range groups {
+			names[g.ID] = g.Name
+		}
+		for i := range responseList {
+			responseList[i].GroupName = names[responseList[i].GroupID]
 		}
 	}
 
@@ -116,6 +141,7 @@ type AddCfgRequest struct {
 	OciRegion      string `json:"ociRegion" binding:"required"`
 	OciKeyPath     string `json:"ociKeyPath" binding:"required"`
 	ProxyID        string `json:"proxyId"`
+	GroupID        string `json:"groupId"`
 }
 
 func (oc *OciController) AddCfg(c *gin.Context) {
@@ -175,7 +201,12 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		OciRegion:      req.OciRegion,
 		OciKeyPath:     req.OciKeyPath,
 		ProxyID:        proxyID,
+		GroupID:        strings.TrimSpace(req.GroupID),
 		CreateTime:     time.Now(),
+	}
+	if !configGroupExists(user.GroupID) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "分组不存在"))
+		return
 	}
 
 	// 先用一次真实请求校验凭据、区域与代理是否可用，避免保存后所有操作才报错。
@@ -215,6 +246,7 @@ type UpdateCfgNameRequest struct {
 	Username   string  `json:"username" binding:"required"`
 	OciKeyPath string  `json:"ociKeyPath"`
 	ProxyID    *string `json:"proxyId"`
+	GroupID    *string `json:"groupId"`
 }
 
 func (oc *OciController) UpdateCfgName(c *gin.Context) {
@@ -254,6 +286,16 @@ func (oc *OciController) UpdateCfgName(c *gin.Context) {
 			}
 		}
 		updates["proxy_id"] = proxyID
+	}
+
+	// 指针为空表示未提交该字段；空字符串表示移出分组。
+	if req.GroupID != nil {
+		groupID := strings.TrimSpace(*req.GroupID)
+		if !configGroupExists(groupID) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "分组不存在"))
+			return
+		}
+		updates["group_id"] = groupID
 	}
 
 	if err := database.GetDB().Model(&models.OciUser{}).Where("id = ?", req.ID).Updates(updates).Error; err != nil {

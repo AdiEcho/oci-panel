@@ -16,8 +16,20 @@ type OciUser struct {
 	OciFingerprint   string     `gorm:"column:oci_fingerprint" json:"ociFingerprint"`
 	OciRegion        string     `gorm:"column:oci_region" json:"ociRegion"`
 	OciKeyPath       string     `gorm:"column:oci_key_path" json:"ociKeyPath"`
-	ProxyID          string     `gorm:"column:proxy_id;index" json:"proxyId"` // 空字符串表示直连
+	ProxyID          string     `gorm:"column:proxy_id;index" json:"proxyId"`            // 空字符串表示直连
+	GroupID          string     `gorm:"column:group_id;index;default:''" json:"groupId"` // 空字符串表示未分组
 	CreateTime       time.Time  `gorm:"column:create_time;autoCreateTime" json:"createTime"`
+}
+
+// OciConfigGroup 配置分组，用于对配置分类并筛选展示。
+type OciConfigGroup struct {
+	ID         string    `gorm:"primaryKey;column:id" json:"id"`
+	Name       string    `gorm:"column:name;not null;uniqueIndex" json:"name"`
+	CreateTime time.Time `gorm:"column:create_time;autoCreateTime" json:"createTime"`
+}
+
+func (OciConfigGroup) TableName() string {
+	return "oci_config_group"
 }
 
 // OciUserListResponse 配置列表响应
@@ -30,6 +42,8 @@ type OciUserListResponse struct {
 	OciRegion        string `json:"ociRegion"`
 	ProxyID          string `json:"proxyId"`
 	ProxyName        string `json:"proxyName"`
+	GroupID          string `json:"groupId"`
+	GroupName        string `json:"groupName"`
 	CreateTime       string `json:"createTime"`
 	InstanceCount    int    `json:"instanceCount"`
 	RunningInstances int    `json:"runningInstances"`
@@ -452,6 +466,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Bandwidth500Operation{},
 		&Bandwidth500Pool{},
 		&ProxyConfig{},
+		&OciConfigGroup{},
 	); err != nil {
 		return err
 	}

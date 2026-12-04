@@ -78,6 +78,11 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 		oci := api.Group("/oci")
 		{
 			oci.POST("/userPage", ociCtrl.UserPage)
+			oci.GET("/group/list", ociCtrl.ListConfigGroups)
+			oci.POST("/group/create", ociCtrl.CreateConfigGroup)
+			oci.POST("/group/update", ociCtrl.UpdateConfigGroup)
+			oci.POST("/group/delete", ociCtrl.DeleteConfigGroup)
+			oci.POST("/group/bind", ociCtrl.BatchBindConfigGroup)
 			oci.POST("/addCfg", ociCtrl.AddCfg)
 			oci.POST("/updateCfgName", ociCtrl.UpdateCfgName)
 			oci.POST("/removeCfg", ociCtrl.RemoveCfg)

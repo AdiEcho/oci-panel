@@ -13,8 +13,18 @@ export interface ConfigItem {
   ociKeyPath?: string
   proxyId?: string
   proxyName?: string
+  groupId?: string
+  groupName?: string
   instanceCount?: number
   runningInstances?: number
+}
+
+/** 配置分组。configCount 为组内配置数量。 */
+export interface ConfigGroupItem {
+  id: string
+  name: string
+  createTime: string
+  configCount: number
 }
 
 /** 配置详情（基础信息；其余字段由后端补充，故带索引签名保持宽松）。 */
@@ -255,8 +265,13 @@ export interface AddSecurityRuleReq {
 
 /** 配置（账号）与其资源（实例/卷/VCN/租户/镜像/流量）相关接口。 */
 export const ociApi = {
-  userPage: (req: { page: number; pageSize: number; username?: string }) =>
+  userPage: (req: { page: number; pageSize: number; username?: string; groupId?: string }) =>
     post<PageResult<ConfigItem>>('/oci/userPage', req),
+  groupList: () => get<ConfigGroupItem[]>('/oci/group/list'),
+  groupCreate: (name: string) => post('/oci/group/create', { name }),
+  groupUpdate: (req: { id: string; name: string }) => post('/oci/group/update', req),
+  groupDelete: (id: string) => post('/oci/group/delete', { id }),
+  groupBind: (ids: string[], groupId: string) => post<{ updated: number }>('/oci/group/bind', { ids, groupId }),
   uploadKey: (formData: FormData) =>
     post<string>('/oci/uploadKey', formData, { headers: { 'Content-Type': 'multipart/form-data' } }),
   addCfg: (req: {
@@ -268,8 +283,9 @@ export const ociApi = {
     ociRegion: string
     ociKeyPath: string
     proxyId?: string
+    groupId?: string
   }) => post('/oci/addCfg', req),
-  updateCfgName: (req: { id: string; username: string; ociKeyPath?: string; proxyId?: string }) =>
+  updateCfgName: (req: { id: string; username: string; ociKeyPath?: string; proxyId?: string; groupId?: string }) =>
     post('/oci/updateCfgName', req),
   removeCfg: (ids: string[]) => post('/oci/removeCfg', { ids }),
 

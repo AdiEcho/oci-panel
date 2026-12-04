@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted } from 'vue'
 import { useMotion } from '@vueuse/motion'
 import { RouterLink } from 'vue-router'
 import {
@@ -15,9 +15,21 @@ import {
   X,
   Check,
   MoreHorizontal,
-  Network
+  Network,
+  Folder,
+  FolderPlus
 } from '@lucide/vue'
-import { ociApi, taskApi, presetApi, keyApi, proxyApi, type KeyItem, type Preset, type ProxyItem } from '@/api'
+import {
+  ociApi,
+  taskApi,
+  presetApi,
+  keyApi,
+  proxyApi,
+  type KeyItem,
+  type Preset,
+  type ProxyItem,
+  type ConfigGroupItem
+} from '@/api'
 import { toast } from '@/composables/useToast'
 import { useSelection } from '@/composables/useSelection'
 import { usePagination } from '@/composables/usePagination'
@@ -40,6 +52,9 @@ import CreateInstanceModal from './configs/components/CreateInstanceModal.vue'
 const configs = ref<Config[]>([])
 const loading = ref(false)
 const searchText = ref('')
+const groups = ref<ConfigGroupItem[]>([])
+// 'all' = 全部分组，'ungrouped' = 未分组，其余为分组 ID
+const groupFilter = ref('all')
 const { currentPage, pageSize, totalPages, applyResult } = usePagination()
 const {
   selectedIds: selectedConfigIds,
@@ -60,6 +75,13 @@ const editingConfig = ref<Config | null>(null)
 const selectedConfigForInstance = ref<Config | null>(null)
 const selectedConfigForDetails = ref<Config | null>(null)
 
+// 分组弹窗状态
+const showGroupModal = ref(false)
+const newGroupName = ref('')
+const groupBusy = ref(false)
+const showBatchGroupModal = ref(false)
+const batchGroupId = ref('')
+
 // 加载状态
 const submitting = ref(false)
 const submittingInstance = ref(false)
@@ -70,7 +92,7 @@ const uploadedFile = ref<File | null>(null)
 const fileInput = ref<HTMLInputElement>()
 
 // 表单
-const form = ref({ username: '', configContent: '', proxyId: '' })
+const form = ref({ username: '', configContent: '', proxyId: '', groupId: '' })
 const instanceForm = ref({
   ociRegion: '',
   ocpus: 1,
@@ -112,7 +134,18 @@ const parseConfigContent = (content: string) => {
 const loadConfigs = async (page = 1) => {
   loading.value = true
   try {
-    const response = await ociApi.userPage({ page, pageSize, username: searchText.value })
+    const req: { page: number; pageSize: number; username?: string; groupId?: string } = {
+      page,
+      pageSize,
+      username: searchText.value
+    }
+    // groupId 缺省表示全部；空字符串表示未分组。
+    if (groupFilter.value === 'ungrouped') {
+      req.groupId = ''
+    } else if (groupFilter.value !== 'all') {
+      req.groupId = groupFilter.value
+    }
+    const response = await ociApi.userPage(req)
     configs.value = response.data.list || []
     applyResult(response.data)
   } catch (error: any) {
@@ -149,6 +182,28 @@ const loadPresets = async () => {
   }
 }
 
+const loadGroups = async () => {
+  try {
+    const response = await ociApi.groupList()
+    groups.value = response.data || []
+    // 当前筛选的分组已被删除时回到全部，避免列表锁死在空结果上。
+    if (
+      groupFilter.value !== 'all' &&
+      groupFilter.value !== 'ungrouped' &&
+      !groups.value.some(g => g.id === groupFilter.value)
+    ) {
+      groupFilter.value = 'all'
+    }
+  } catch {
+    groups.value = []
+  }
+}
+
+watch(groupFilter, () => {
+  clearSelection()
+  loadConfigs(1)
+})
+
 const applyPreset = (presetId: string) => {
   if (!presetId) return
   const preset = presets.value.find(p => p.id === presetId)
@@ -177,13 +232,13 @@ const handleSearch = debounce(() => {
   loadConfigs(1)
 }, 300)
 const openAddModal = async () => {
-  await loadProxies()
+  await Promise.all([loadProxies(), loadGroups()])
   showAddModal.value = true
 }
 const closeModal = () => {
   showAddModal.value = false
   editingConfig.value = null
-  form.value = { username: '', configContent: '', proxyId: '' }
+  form.value = { username: '', configContent: '', proxyId: '', groupId: '' }
   uploadedFile.value = null
 }
 const handleFileDrop = (e: DragEvent) => {
@@ -219,7 +274,8 @@ const submitForm = async () => {
         id: editingConfig.value.id,
         username: form.value.username,
         ociKeyPath: uploadedFile.value ? keyPath : undefined,
-        proxyId: form.value.proxyId
+        proxyId: form.value.proxyId,
+        groupId: form.value.groupId
       })
       toast.success('配置已更新')
     } else {
@@ -228,7 +284,8 @@ const submitForm = async () => {
         tenantName: form.value.username,
         ...parsedConfig,
         ociKeyPath: keyPath,
-        proxyId: form.value.proxyId || undefined
+        proxyId: form.value.proxyId || undefined,
+        groupId: form.value.groupId
       })
       toast.success('配置已添加')
     }
@@ -246,9 +303,10 @@ const editConfig = async (config: Config) => {
   form.value = {
     username: config.username,
     configContent: `user=${config.ociUserId || ''}\nfingerprint=${config.ociFingerprint || ''}\ntenancy=${config.ociTenantId || ''}\nregion=${config.ociRegion || ''}`,
-    proxyId: config.proxyId || ''
+    proxyId: config.proxyId || '',
+    groupId: config.groupId || ''
   }
-  await loadProxies()
+  await Promise.all([loadProxies(), loadGroups()])
   showAddModal.value = true
 }
 
@@ -297,6 +355,85 @@ const submitBatchProxy = async () => {
     toast.error(error.message || '设置代理失败')
   } finally {
     bindingProxy.value = false
+  }
+}
+
+// 分组管理
+const openGroupModal = async () => {
+  newGroupName.value = ''
+  await loadGroups()
+  showGroupModal.value = true
+}
+const createGroup = async () => {
+  const name = newGroupName.value.trim()
+  if (!name) return
+  groupBusy.value = true
+  try {
+    await ociApi.groupCreate(name)
+    newGroupName.value = ''
+    toast.success('分组已创建')
+    await loadGroups()
+  } catch (error: any) {
+    toast.error(error.message || '创建分组失败')
+  } finally {
+    groupBusy.value = false
+  }
+}
+const renameGroup = async (group: ConfigGroupItem) => {
+  const name = window.prompt('重命名分组', group.name)
+  if (name === null) return
+  const trimmed = name.trim()
+  if (!trimmed || trimmed === group.name) return
+  groupBusy.value = true
+  try {
+    await ociApi.groupUpdate({ id: group.id, name: trimmed })
+    toast.success('分组已更新')
+    await loadGroups()
+    await loadConfigs(currentPage.value)
+  } catch (error: any) {
+    toast.error(error.message || '更新分组失败')
+  } finally {
+    groupBusy.value = false
+  }
+}
+const deleteGroup = async (group: ConfigGroupItem) => {
+  if (!confirm(`确定删除分组「${group.name}」吗？组内配置将移至未分组`)) return
+  groupBusy.value = true
+  try {
+    const res = await ociApi.groupDelete(group.id)
+    toast.success(res.message || '分组已删除')
+    await loadGroups()
+    await loadConfigs(1)
+  } catch (error: any) {
+    toast.error(error.message || '删除分组失败')
+  } finally {
+    groupBusy.value = false
+  }
+}
+
+// 批量设置分组
+const openBatchGroup = async () => {
+  batchGroupId.value = ''
+  await loadGroups()
+  showBatchGroupModal.value = true
+}
+const closeBatchGroupModal = () => {
+  showBatchGroupModal.value = false
+  batchGroupId.value = ''
+}
+const submitBatchGroup = async () => {
+  groupBusy.value = true
+  try {
+    const response = await ociApi.groupBind([...selectedConfigIds.value], batchGroupId.value)
+    toast.success(`已更新 ${response.data.updated} 个配置的分组`)
+    closeBatchGroupModal()
+    clearSelection()
+    await loadGroups()
+    await loadConfigs(currentPage.value)
+  } catch (error: any) {
+    toast.error(error.message || '设置分组失败')
+  } finally {
+    groupBusy.value = false
   }
 }
 
@@ -378,6 +515,7 @@ const viewConfigDetails = (config: Config) => {
 
 onMounted(() => {
   loadConfigs()
+  loadGroups()
 })
 
 const headerRef = ref<HTMLElement>()
@@ -393,6 +531,10 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
         <Badge v-if="selectedConfigIds.length > 0" variant="secondary">已选择 {{ selectedConfigIds.length }} 项</Badge>
       </div>
       <div class="flex gap-2">
+        <Button v-if="selectedConfigIds.length > 0" variant="outline" @click="openBatchGroup">
+          <FolderPlus class="w-4 h-4" />
+          设置分组
+        </Button>
         <Button v-if="selectedConfigIds.length > 0" variant="outline" @click="openBatchProxy">
           <Network class="w-4 h-4" />
           批量设置代理
@@ -420,9 +562,22 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
       class="border-border/50"
     >
       <CardHeader class="border-b border-border/50 pb-4">
-        <div class="relative max-w-md">
-          <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-          <Input v-model="searchText" placeholder="搜索配置名..." class="pl-10" @input="handleSearch" />
+        <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+          <div class="relative flex-1 max-w-md">
+            <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <Input v-model="searchText" placeholder="搜索配置名..." class="pl-10" @input="handleSearch" />
+          </div>
+          <Select v-model="groupFilter" class="w-full sm:w-48">
+            <option value="all">全部分组</option>
+            <option value="ungrouped">未分组</option>
+            <option v-for="group in groups" :key="group.id" :value="group.id">
+              {{ group.name }}（{{ group.configCount }}）
+            </option>
+          </Select>
+          <Button variant="outline" @click="openGroupModal">
+            <Folder class="w-4 h-4" />
+            分组管理
+          </Button>
         </div>
       </CardHeader>
       <CardContent class="p-0">
@@ -438,6 +593,7 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
               </TableHead>
               <TableHead>配置名</TableHead>
               <TableHead>租户名称</TableHead>
+              <TableHead>分组</TableHead>
               <TableHead class="hidden lg:table-cell">创建时间</TableHead>
               <TableHead>区域</TableHead>
               <TableHead>代理</TableHead>
@@ -447,12 +603,12 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
           </TableHeader>
           <TableBody>
             <TableRow v-if="loading">
-              <TableCell colspan="8" class="h-32 text-center">
+              <TableCell colspan="9" class="h-32 text-center">
                 <Loader2 class="w-8 h-8 mx-auto animate-spin text-primary" />
               </TableCell>
             </TableRow>
             <TableRow v-else-if="!configs.length">
-              <TableCell colspan="8" class="h-32 text-center text-muted-foreground">暂无配置</TableCell>
+              <TableCell colspan="9" class="h-32 text-center text-muted-foreground">暂无配置</TableCell>
             </TableRow>
             <TableRow
               v-for="(config, index) in configs"
@@ -470,6 +626,10 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
               </TableCell>
               <TableCell class="font-medium">{{ config.username }}</TableCell>
               <TableCell class="text-muted-foreground">{{ config.tenantName || '-' }}</TableCell>
+              <TableCell>
+                <Badge v-if="config.groupName" variant="secondary">{{ config.groupName }}</Badge>
+                <span v-else class="text-sm text-muted-foreground">未分组</span>
+              </TableCell>
               <TableCell class="text-sm text-muted-foreground hidden lg:table-cell">
                 {{ config.tenantCreateTime || '-' }}
               </TableCell>
@@ -543,6 +703,13 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
         <div>
           <label class="block text-sm font-medium mb-2">配置名称</label>
           <Input v-model="form.username" placeholder="例: 我的OCI配置" required />
+        </div>
+        <div>
+          <label class="block text-sm font-medium mb-2">分组</label>
+          <Select v-model="form.groupId">
+            <option value="">未分组</option>
+            <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
+          </Select>
         </div>
         <div>
           <label class="block text-sm font-medium mb-2">代理</label>
@@ -640,6 +807,69 @@ useMotion(headerRef, { initial: { opacity: 0, y: -20 }, enter: { opacity: 1, y: 
           </Button>
         </DialogFooter>
       </form>
+    </Dialog>
+
+    <!-- Batch Group Modal -->
+    <Dialog v-model:open="showBatchGroupModal">
+      <DialogHeader class="mb-4">
+        <DialogTitle>批量设置分组</DialogTitle>
+        <DialogDescription>为选中的 {{ selectedConfigIds.length }} 个配置统一指定分组</DialogDescription>
+      </DialogHeader>
+      <form class="space-y-4" @submit.prevent="submitBatchGroup">
+        <div>
+          <label class="block text-sm font-medium mb-2">分组</label>
+          <Select v-model="batchGroupId">
+            <option value="">未分组</option>
+            <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
+          </Select>
+          <p class="text-xs text-muted-foreground mt-1">已属于其他分组的配置将被移入所选分组</p>
+        </div>
+        <DialogFooter class="mt-6">
+          <Button type="button" variant="outline" @click="closeBatchGroupModal">取消</Button>
+          <Button type="submit" :disabled="groupBusy">
+            <Loader2 v-if="groupBusy" class="w-4 h-4 animate-spin" />
+            {{ groupBusy ? '设置中...' : '确定' }}
+          </Button>
+        </DialogFooter>
+      </form>
+    </Dialog>
+
+    <!-- Group Manage Modal -->
+    <Dialog v-model:open="showGroupModal">
+      <DialogHeader class="mb-4">
+        <DialogTitle>分组管理</DialogTitle>
+        <DialogDescription>创建分组后可在列表中筛选；删除分组不会删除配置</DialogDescription>
+      </DialogHeader>
+      <div class="space-y-4">
+        <form class="flex gap-2" @submit.prevent="createGroup">
+          <Input v-model="newGroupName" placeholder="新分组名称..." maxlength="40" />
+          <Button type="submit" :disabled="groupBusy || !newGroupName.trim()">新建</Button>
+        </form>
+        <div v-if="!groups.length" class="py-6 text-center text-sm text-muted-foreground">暂无分组</div>
+        <div v-else class="space-y-2 max-h-80 overflow-y-auto">
+          <div
+            v-for="group in groups"
+            :key="group.id"
+            class="flex items-center justify-between rounded-md border border-border/60 px-3 py-2"
+          >
+            <div>
+              <p class="text-sm font-medium">{{ group.name }}</p>
+              <p class="text-xs text-muted-foreground">{{ group.configCount }} 个配置</p>
+            </div>
+            <div class="flex gap-1">
+              <Button size="sm" variant="ghost" :disabled="groupBusy" @click="renameGroup(group)">
+                <Edit class="w-4 h-4" />
+              </Button>
+              <Button size="sm" variant="ghost" :disabled="groupBusy" @click="deleteGroup(group)">
+                <Trash2 class="w-4 h-4 text-destructive" />
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <DialogFooter class="mt-6">
+        <Button variant="outline" @click="showGroupModal = false">关闭</Button>
+      </DialogFooter>
     </Dialog>
 
     <!-- Create Instance Modal（配置列表与配置详情实例列表共用） -->
