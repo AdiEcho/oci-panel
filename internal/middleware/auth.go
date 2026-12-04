@@ -191,7 +191,21 @@ func AuthMiddleware() gin.HandlerFunc {
 // RequestBodyLimit bounds every HTTP request body before handlers parse JSON or
 // multipart data. Individual upload handlers may apply a smaller limit.
 func RequestBodyLimit(maxBytes int64) gin.HandlerFunc {
+	return RequestBodyLimitExcept(maxBytes)
+}
+
+// RequestBodyLimitExcept 与 RequestBodyLimit 相同，但对指定的精确路径跳过限制，
+// 由该路由的 handler 自行设置更大的上限（例如对象存储流式上传）。
+func RequestBodyLimitExcept(maxBytes int64, exemptPaths ...string) gin.HandlerFunc {
+	exempt := make(map[string]struct{}, len(exemptPaths))
+	for _, p := range exemptPaths {
+		exempt[p] = struct{}{}
+	}
 	return func(c *gin.Context) {
+		if _, ok := exempt[c.Request.URL.Path]; ok {
+			c.Next()
+			return
+		}
 		if c.Request.Body != nil {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 		}

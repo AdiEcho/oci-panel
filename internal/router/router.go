@@ -20,7 +20,7 @@ type Services struct {
 }
 
 func Setup(r *gin.Engine, cfg *config.Config) *Services {
-	r.Use(middleware.RequestBodyLimit(2 << 20))
+	r.Use(middleware.RequestBodyLimitExcept(2<<20, "/api/oci/objectStorage/object/upload"))
 	r.Use(middleware.CORS(cfg.Web.AllowOrigins))
 	r.Use(middleware.AuthMiddleware())
 
@@ -112,6 +112,32 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			oci.POST("/vcn/create", ociCtrl.CreateVcn)
 			oci.POST("/images", ociCtrl.ListImages)
 			oci.POST("/shapes", ociCtrl.ListShapes)
+
+			// 引导卷备份
+			oci.POST("/backup/list", ociCtrl.ListBootVolumeBackups)
+			oci.POST("/backup/create", ociCtrl.CreateBootVolumeBackup)
+			oci.POST("/backup/delete", ociCtrl.DeleteBootVolumeBackup)
+			oci.POST("/backup/restore", ociCtrl.RestoreBootVolumeBackup)
+
+			// 对象存储
+			oci.POST("/objectStorage/buckets", ociCtrl.ListObjectStorageBuckets)
+			oci.POST("/objectStorage/bucket/create", ociCtrl.CreateObjectStorageBucket)
+			oci.POST("/objectStorage/bucket/delete", ociCtrl.DeleteObjectStorageBucket)
+			oci.POST("/objectStorage/objects", ociCtrl.ListObjectStorageObjects)
+			oci.POST("/objectStorage/object/upload", ociCtrl.UploadObjectStorageObject)
+			oci.POST("/objectStorage/object/delete", ociCtrl.DeleteObjectStorageObject)
+			oci.POST("/objectStorage/object/downloadUrl", ociCtrl.CreateObjectStorageDownloadURL)
+
+			// MySQL HeatWave
+			oci.POST("/mysql/systems", ociCtrl.ListMysqlDbSystems)
+			oci.POST("/mysql/shapes", ociCtrl.ListMysqlShapes)
+			oci.POST("/mysql/availabilityDomains", ociCtrl.ListMysqlAvailabilityDomains)
+			oci.POST("/mysql/create", ociCtrl.CreateMysqlDbSystem)
+			oci.POST("/mysql/action", ociCtrl.MysqlDbSystemAction)
+			oci.POST("/mysql/delete", ociCtrl.DeleteMysqlDbSystem)
+			oci.POST("/mysql/heatwave/add", ociCtrl.AddMysqlHeatWaveCluster)
+			oci.POST("/mysql/heatwave/delete", ociCtrl.DeleteMysqlHeatWaveCluster)
+			oci.POST("/mysql/heatwave/action", ociCtrl.MysqlHeatWaveAction)
 		}
 
 		instanceCtrl := controllers.NewInstanceController(instanceService, wsService)

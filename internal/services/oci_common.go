@@ -19,7 +19,9 @@ import (
 	"github.com/oracle/oci-go-sdk/v65/identity"
 	"github.com/oracle/oci-go-sdk/v65/identitydomains"
 	"github.com/oracle/oci-go-sdk/v65/monitoring"
+	"github.com/oracle/oci-go-sdk/v65/mysql"
 	"github.com/oracle/oci-go-sdk/v65/networkloadbalancer"
+	"github.com/oracle/oci-go-sdk/v65/objectstorage"
 )
 
 type OCIService struct {
@@ -48,6 +50,9 @@ type cachedClients struct {
 	identity       *identity.IdentityClient
 	monitoring     *monitoring.MonitoringClient
 	nlb            *networkloadbalancer.NetworkLoadBalancerClient
+	objectStorage  *objectstorage.ObjectStorageClient
+	mysql          *mysql.DbSystemClient
+	mysqlAAS       *mysql.MysqlaasClient
 	httpClient     *http.Client
 	mu             sync.Mutex
 }
@@ -408,6 +413,72 @@ func (s *OCIService) GetNetworkLoadBalancerClient(user *models.OciUser) (network
 	}
 	cc.applyHTTPClient(&client.BaseClient)
 	cc.nlb = &client
+	return client, nil
+}
+
+func (s *OCIService) GetObjectStorageClient(user *models.OciUser) (objectstorage.ObjectStorageClient, error) {
+	cc, err := s.getCachedClients(user)
+	if err != nil {
+		return objectstorage.ObjectStorageClient{}, err
+	}
+
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	if cc.objectStorage != nil {
+		return *cc.objectStorage, nil
+	}
+
+	client, err := objectstorage.NewObjectStorageClientWithConfigurationProvider(cc.configProvider)
+	if err != nil {
+		return objectstorage.ObjectStorageClient{}, err
+	}
+	cc.applyHTTPClient(&client.BaseClient)
+	cc.objectStorage = &client
+	return client, nil
+}
+
+func (s *OCIService) GetMysqlClient(user *models.OciUser) (mysql.DbSystemClient, error) {
+	cc, err := s.getCachedClients(user)
+	if err != nil {
+		return mysql.DbSystemClient{}, err
+	}
+
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	if cc.mysql != nil {
+		return *cc.mysql, nil
+	}
+
+	client, err := mysql.NewDbSystemClientWithConfigurationProvider(cc.configProvider)
+	if err != nil {
+		return mysql.DbSystemClient{}, err
+	}
+	cc.applyHTTPClient(&client.BaseClient)
+	cc.mysql = &client
+	return client, nil
+}
+
+func (s *OCIService) GetMysqlAASClient(user *models.OciUser) (mysql.MysqlaasClient, error) {
+	cc, err := s.getCachedClients(user)
+	if err != nil {
+		return mysql.MysqlaasClient{}, err
+	}
+
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	if cc.mysqlAAS != nil {
+		return *cc.mysqlAAS, nil
+	}
+
+	client, err := mysql.NewMysqlaasClientWithConfigurationProvider(cc.configProvider)
+	if err != nil {
+		return mysql.MysqlaasClient{}, err
+	}
+	cc.applyHTTPClient(&client.BaseClient)
+	cc.mysqlAAS = &client
 	return client, nil
 }
 

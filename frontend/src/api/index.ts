@@ -56,3 +56,18 @@ export type {
   AddSecurityRuleReq,
   NlbPoolItem
 } from './oci'
+
+export { backupApi } from './backup'
+export type { BootVolumeBackupInfo } from './backup'
+
+export { objectStorageApi } from './objectStorage'
+export type { ObjectStorageBucketInfo, ObjectStorageObjectInfo } from './objectStorage'
+
+export { mysqlApi } from './mysql'
+export type {
+  MysqlDbSystemInfo,
+  MysqlShapeInfo,
+  MysqlHeatWaveClusterInfo,
+  MysqlEndpointInfo,
+  MysqlAction
+} from './mysql'

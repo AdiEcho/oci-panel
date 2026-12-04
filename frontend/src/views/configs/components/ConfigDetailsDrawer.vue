@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, watch } from 'vue'
-import { X, Loader2, RefreshCw, Plus, Settings, Server, HardDrive, Network, BarChart3 } from '@lucide/vue'
+import { X, Loader2, RefreshCw, Plus, Settings, Server, HardDrive, Network, BarChart3, Archive, Box, Database } from '@lucide/vue'
 import { ociApi, instanceApi } from '@/api'
 import { toast } from '@/composables/useToast'
 import { Button } from '@/components/ui/button'
@@ -13,6 +13,9 @@ import InstancesTab from './tabs/InstancesTab.vue'
 import VolumesTab from './tabs/VolumesTab.vue'
 import VcnsTab from './tabs/VcnsTab.vue'
 import TrafficTab from './tabs/TrafficTab.vue'
+import BootVolumeBackupsTab from './tabs/BootVolumeBackupsTab.vue'
+import ObjectStorageTab from './tabs/ObjectStorageTab.vue'
+import MysqlTab from './tabs/MysqlTab.vue'
 import UserListCard from './UserListCard.vue'
 import EditInstanceModal from './EditInstanceModal.vue'
 import CreateInstanceModal from './CreateInstanceModal.vue'
@@ -52,6 +55,9 @@ const tabTraffic = ref<{ time: string[]; inbound: string[]; outbound: string[] }
   inbound: [],
   outbound: []
 })
+// 扩展标签页（备份/对象存储/MySQL）自管数据：刷新通过递增 key 触发子组件重载。
+const extensionRefreshKey = ref(0)
+const extensionLoading = ref(false)
 const instanceActionLoading = reactive<Record<string, boolean>>({})
 
 // 流量查询
@@ -81,7 +87,10 @@ const tabs = [
   { key: 'instances', label: '实例列表', icon: Server },
   { key: 'volumes', label: '引导卷', icon: HardDrive },
   { key: 'vcns', label: 'VCN网络', icon: Network },
-  { key: 'traffic', label: '流量统计', icon: BarChart3 }
+  { key: 'traffic', label: '流量统计', icon: BarChart3 },
+  { key: 'backups', label: '系统盘备份', icon: Archive },
+  { key: 'objectStorage', label: '对象存储', icon: Box },
+  { key: 'mysql', label: 'MySQL HeatWave', icon: Database }
 ]
 
 const formatDateTime = (date: Date) => {
@@ -122,6 +131,8 @@ const resetDetails = () => {
   tabVCNs.value = []
   tabTenant.value = null
   tabTraffic.value = { time: [], inbound: [], outbound: [] }
+  extensionLoading.value = false
+  activeTab.value = 'basic'
 }
 
 watch(
@@ -246,6 +257,10 @@ const refreshCurrentTab = async () => {
   else if (activeTab.value === 'volumes') await loadVolumes(true)
   else if (activeTab.value === 'vcns') await loadVCNs(true)
   else if (activeTab.value === 'traffic') await loadTrafficCondition()
+  else {
+    extensionRefreshKey.value++
+    return
+  }
 }
 
 watch(activeTab, newTab => {
@@ -459,8 +474,13 @@ const onInstanceCreated = () => {
                     <Plus class="w-4 h-4" />
                     创建实例
                   </Button>
-                  <Button variant="outline" size="sm" :disabled="loadingTab" @click="refreshCurrentTab">
-                    <RefreshCw :class="['w-4 h-4', loadingTab && 'animate-spin']" />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    :disabled="loadingTab || extensionLoading"
+                    @click="refreshCurrentTab"
+                  >
+                    <RefreshCw :class="['w-4 h-4', (loadingTab || extensionLoading) && 'animate-spin']" />
                     刷新
                   </Button>
                 </div>
@@ -506,6 +526,30 @@ const onInstanceCreated = () => {
                 <!-- 500Mbps 所用 NLB：可先创建、后分配给实例 -->
                 <NlbPoolCard :user-id="configDetails.userId" />
               </div>
+
+              <!-- Boot Volume Backups Tab -->
+              <BootVolumeBackupsTab
+                v-if="activeTab === 'backups'"
+                :user-id="configDetails.userId"
+                :refresh-key="extensionRefreshKey"
+                @loading="extensionLoading = $event"
+              />
+
+              <!-- Object Storage Tab -->
+              <ObjectStorageTab
+                v-if="activeTab === 'objectStorage'"
+                :user-id="configDetails.userId"
+                :refresh-key="extensionRefreshKey"
+                @loading="extensionLoading = $event"
+              />
+
+              <!-- MySQL HeatWave Tab -->
+              <MysqlTab
+                v-if="activeTab === 'mysql'"
+                :user-id="configDetails.userId"
+                :refresh-key="extensionRefreshKey"
+                @loading="extensionLoading = $event"
+              />
 
               <!-- Traffic Tab -->
               <TrafficTab
