@@ -866,36 +866,36 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 
 		var otherManagedDedicatedNlb *networkloadbalancer.NetworkLoadBalancerSummary
 		var otherInstanceID string
-		// 实例存活缓存：用来识别「标签还指着已删除实例」的独享 ELB
+		// 实例存活缓存：用来识别「标签还指着已删除实例」的独享 NLB
 		live := newInstanceLiveness(s, user)
 
-		// 独享模式指定了 ELB：校验是否确实无存活归属，可则直接占用
+		// 独享模式指定了 NLB：校验是否确实无存活归属，可则直接占用
 		if req.Mode == ModeDedicated && req.NLBID != "" {
 			detail, dErr := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, req.NLBID, vcnID)
 			switch {
 			case dErr != nil:
-				resp.Warnings = append(resp.Warnings, fmt.Sprintf("指定的 ELB 不可用: %v", dErr))
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("指定的 NLB 不可用: %v", dErr))
 			case detail.FreeformTags == nil || detail.FreeformTags[tagManagedKey] != tagManagedVal || detail.FreeformTags[tagFeatureKey] != tagFeatureVal:
-				resp.Warnings = append(resp.Warnings, "指定的 ELB 不是由面板创建或纳管的负载均衡器")
+				resp.Warnings = append(resp.Warnings, "指定的 NLB 不是由面板创建或纳管的负载均衡器")
 			case detail.FreeformTags[tagModeKey] == ModeSharedPorts:
-				resp.Warnings = append(resp.Warnings, "指定的 ELB 属于共享端口池，请切换到「共享端口」模式")
+				resp.Warnings = append(resp.Warnings, "指定的 NLB 属于共享端口池，请切换到「共享端口」模式")
 			default:
 				owner := detail.FreeformTags[tagInstanceKey]
 				aliveCount, _ := s.memberBreakdown(req.NLBID, live)
 				if aliveCount > 0 || (owner != "" && owner != req.InstanceID && live.alive(owner)) {
-					resp.Warnings = append(resp.Warnings, "指定的 ELB 仍被其它存活实例占用")
+					resp.Warnings = append(resp.Warnings, "指定的 NLB 仍被其它存活实例占用")
 				} else {
 					resp.CanReuseNlb = true
 					resp.NlbID = req.NLBID
 					resp.NlbAccessIP = getPublicIPFromNlbAddresses(detail.IpAddresses)
 					if owner == "" || !live.alive(owner) {
-						resp.Warnings = append(resp.Warnings, "该 ELB 的原归属实例已不存在，开启时将直接重新分配")
+						resp.Warnings = append(resp.Warnings, "该 NLB 的原归属实例已不存在，开启时将直接重新分配")
 					}
 				}
 			}
 		}
 
-		// 若已预建/指定了 ELB 池，优先按它生成计划
+		// 若已预建/指定了 NLB 池，优先按它生成计划
 		if req.Mode == ModeSharedPorts {
 			candidate := req.NLBID
 			if candidate == "" {
@@ -907,7 +907,7 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 					resp.NlbID = candidate
 					resp.NlbAccessIP = pubIP
 				} else if req.NLBID != "" {
-					resp.Warnings = append(resp.Warnings, fmt.Sprintf("指定的 ELB 不可用: %v", rErr))
+					resp.Warnings = append(resp.Warnings, fmt.Sprintf("指定的 NLB 不可用: %v", rErr))
 				}
 			}
 		}
@@ -915,7 +915,7 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 		// 寻找同 VCN 的受管共享 NLB
 		for _, nlb := range activeItems {
 			if resp.CanReuseNlb {
-				break // 已由 ELB 池确定，不再覆盖
+				break // 已由 NLB 池确定，不再覆盖
 			}
 			tags := nlb.FreeformTags
 			if tags != nil && tags[tagManagedKey] == tagManagedVal && tags[tagFeatureKey] == tagFeatureVal {
@@ -945,7 +945,7 @@ func (s *Bandwidth500Service) Plan500Mbps(ctx context.Context, user *models.OciU
 								resp.CanReuseNlb = true
 								resp.NlbID = *nlb.Id
 								resp.NlbAccessIP = getPublicIPFromNlbAddresses(nlb.IpAddresses)
-								resp.Warnings = append(resp.Warnings, fmt.Sprintf("ELB %s 的原归属实例已被删除，开启时将自动回收并转为共享池。", *nlb.Id))
+								resp.Warnings = append(resp.Warnings, fmt.Sprintf("NLB %s 的原归属实例已被删除，开启时将自动回收并转为共享池。", *nlb.Id))
 								break
 							}
 						}
@@ -1182,7 +1182,7 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 	var endpoints []models.Bandwidth500Endpoint
 
 	if req.Mode == ModeSharedPorts {
-		// 共享模式：优先使用预建/指定的 ELB 池，其次复用同 VCN 既有共享池，否则新建；绝不改动其它实例资源
+		// 共享模式：优先使用预建/指定的 NLB 池，其次复用同 VCN 既有共享池，否则新建；绝不改动其它实例资源
 		nlbID, publicIP, err = s.acquireSharedNlb(ctx, user, nlbClient, compartmentID, *vnic.SubnetId, vcnID, req.NLBID)
 		if err != nil {
 			return "", recordFailure(err, "failed to ensure shared NLB")
@@ -1196,7 +1196,7 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 			return "", recordFailure(err, "failed to ensure instance endpoints")
 		}
 	} else {
-		// 独享全端口模式：可指定一台归属已失效的 ELB 直接占用，否则自动新建
+		// 独享全端口模式：可指定一台归属已失效的 NLB 直接占用，否则自动新建
 		nlbID, publicIP, err = s.ensureDedicatedNlb(ctx, user, vnClient, nlbClient, compartmentID, *vnic.SubnetId, vcnID, req.InstanceID, privateIP, req.NLBID, req.SSHPort)
 		if err != nil {
 			return "", recordFailure(err, "failed to ensure dedicated NLB")
@@ -1239,7 +1239,7 @@ func (s *Bandwidth500Service) Enable500MbpsOrchestrated(ctx context.Context, use
 	binding.ObservedHealth = "healthy"
 	_ = database.GetDB().Save(&binding).Error
 
-	// 共享模式下同步 ELB 池归属，避免该 ELB 被其他实例重复认领
+	// 共享模式下同步 NLB 池归属，避免该 NLB 被其他实例重复认领
 	if req.Mode == ModeSharedPorts {
 		s.markPoolAssigned(user, nlbID, req.InstanceID, vcnID)
 	}
@@ -1302,7 +1302,7 @@ func (s *Bandwidth500Service) ensureNatGateway(ctx context.Context, vnClient cor
 }
 
 // ensureDedicatedNlb 确保独享全端口 NLB（幂等支持，若已存在且正常则复用）。
-// preferredNlbID 非空时优先尝试占用指定的、已无存活归属的独享 ELB。
+// preferredNlbID 非空时优先尝试占用指定的、已无存活归属的独享 NLB。
 func (s *Bandwidth500Service) ensureDedicatedNlb(ctx context.Context, user *models.OciUser, vnClient core.VirtualNetworkClient, nlbClient networkloadbalancer.NetworkLoadBalancerClient, compartmentID, subnetID, vcnID, instanceID, privateIP, preferredNlbID string, sshPort int) (string, string, error) {
 	if preferredNlbID != "" {
 		return s.claimDedicatedNlb(ctx, user, vnClient, nlbClient, preferredNlbID, vcnID, instanceID, privateIP, sshPort)
@@ -1511,7 +1511,7 @@ func (s *Bandwidth500Service) ensureSharedNlb(ctx context.Context, user *models.
 	return nlbID, pubIP, nil
 }
 
-// claimDedicatedNlb 把一台已无存活归属的独享 ELB 重新指向目标实例。
+// claimDedicatedNlb 把一台已无存活归属的独享 NLB 重新指向目标实例。
 // 只校验并修改这台 NLB 自身：VCN 必须一致、必须有公网 IP、不能有存活成员，
 // 否则共享池/其他实例的流量会被截断。
 func (s *Bandwidth500Service) claimDedicatedNlb(ctx context.Context, user *models.OciUser, vnClient core.VirtualNetworkClient, nlbClient networkloadbalancer.NetworkLoadBalancerClient, nlbID, vcnID, instanceID, privateIP string, sshPort int) (string, string, error) {
@@ -1521,24 +1521,24 @@ func (s *Bandwidth500Service) claimDedicatedNlb(ctx context.Context, user *model
 	}
 	tags := detail.FreeformTags
 	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
-		return "", "", fmt.Errorf("ELB %s 不是由面板创建或纳管的负载均衡器", nlbID)
+		return "", "", fmt.Errorf("NLB %s 不是由面板创建或纳管的负载均衡器", nlbID)
 	}
 	if tags[tagModeKey] == ModeSharedPorts {
-		return "", "", fmt.Errorf("ELB %s 属于共享端口池，请在「共享端口」模式中选择", nlbID)
+		return "", "", fmt.Errorf("NLB %s 属于共享端口池，请在「共享端口」模式中选择", nlbID)
 	}
 
 	live := newInstanceLiveness(s, user)
 	aliveCount, dead := s.memberBreakdown(nlbID, live)
 	owner := tags[tagInstanceKey]
 	if aliveCount > 0 || (owner != "" && owner != instanceID && live.alive(owner)) {
-		return "", "", fmt.Errorf("ELB %s 仍被其它存活实例占用，不能直接占用", nlbID)
+		return "", "", fmt.Errorf("NLB %s 仍被其它存活实例占用，不能直接占用", nlbID)
 	}
 
 	publicIP := getPublicIPFromNlbAddresses(detail.IpAddresses)
 	if publicIP == "" {
 		publicIP, err = s.waitForNlbActiveAndPublicIP(ctx, nlbClient, nlbID)
 		if err != nil {
-			return "", "", fmt.Errorf("ELB %s 暂无公网 IP，无法作为独享入口: %w", nlbID, err)
+			return "", "", fmt.Errorf("NLB %s 暂无公网 IP，无法作为独享入口: %w", nlbID, err)
 		}
 	}
 
@@ -1631,10 +1631,10 @@ func (s *Bandwidth500Service) claimDedicatedNlb(ctx context.Context, user *model
 		},
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("写入 ELB 归属标签失败: %w", ClassifyOCIError(err))
+		return "", "", fmt.Errorf("写入 NLB 归属标签失败: %w", ClassifyOCIError(err))
 	}
 	if err := s.waitForWorkRequest(ctx, nlbClient, tagResp.OpcWorkRequestId); err != nil {
-		return "", "", fmt.Errorf("写入 ELB 归属标签未完成: %w", err)
+		return "", "", fmt.Errorf("写入 NLB 归属标签未完成: %w", err)
 	}
 
 	// 已被实例独占，旧的池记录不再适用
@@ -2048,7 +2048,7 @@ func (s *Bandwidth500Service) Disable500MbpsOrchestrated(ctx context.Context, us
 		binding.ObservedHealth = "unknown"
 		_ = database.GetDB().Save(&binding).Error
 
-		// ELB 已无任何成员时回池，供下台实例直接分配
+		// NLB 已无任何成员时回池，供下台实例直接分配
 		s.releasePoolNlb(binding.NlbID)
 	}
 

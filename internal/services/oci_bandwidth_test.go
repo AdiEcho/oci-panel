@@ -302,7 +302,7 @@ func TestFormatWorkRequestErrorDetails(t *testing.T) {
 }
 
 func TestNlbPoolAssignmentLifecycle(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "test_elb_pool.db")
+	dbPath := filepath.Join(t.TempDir(), "test_nlb_pool.db")
 	if err := database.InitDB(dbPath); err != nil {
 		t.Fatalf("failed to init db: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestNlbPoolAssignmentLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 members, got %d", got)
 	}
 
-	// 2. 开启成功后将预建 ELB 标记为已分配
+	// 2. 开启成功后将预建 NLB 标记为已分配
 	bwService.markPoolAssigned(user, "nlb-1", "inst-1", "vcn-1")
 	var pool models.Bandwidth500Pool
 	if err := database.GetDB().Where("nlb_id = ?", "nlb-1").First(&pool).Error; err != nil {
@@ -406,7 +406,7 @@ func TestWithinPoolGrace(t *testing.T) {
 }
 
 func TestMemberBreakdownIgnoresDeletedInstances(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "test_elb_members.db")
+	dbPath := filepath.Join(t.TempDir(), "test_nlb_members.db")
 	if err := database.InitDB(dbPath); err != nil {
 		t.Fatalf("failed to init db: %v", err)
 	}

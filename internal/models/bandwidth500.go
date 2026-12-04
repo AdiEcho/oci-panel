@@ -74,8 +74,8 @@ type Bandwidth500OriginalSnapshot struct {
 	HadExplicitRoute    bool     `json:"hadExplicitRoute"`
 }
 
-// Bandwidth500Pool 表示预先创建、尚未分配或已分配给某台实例的受管共享 NLB（ELB）资源记录。
-// 用于「先在配置详情里建好 ELB，之后再分配给机器」的流程：创建时不绑定实例，
+// Bandwidth500Pool 表示预先创建、尚未分配或已分配给某台实例的受管共享 NLB（网络负载均衡器）资源记录。
+// 用于「先在配置详情里建好 NLB，之后再分配给机器」的流程：创建时不绑定实例，
 // 分配时才把该 NLB 接入某台实例的 500Mbps 网络编排（NAT + 路由 + 端口映射）。
 type Bandwidth500Pool struct {
 	ID            string    `gorm:"primaryKey;column:id;type:varchar(64)" json:"id"`
@@ -98,7 +98,7 @@ type Bandwidth500Pool struct {
 	UpdatedAt     time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updatedAt"`
 }
 
-// Bandwidth500PoolView 是提供给配置详情卡片的 ELB 视图（合并数据库记录与云端实时状态）
+// Bandwidth500PoolView 是提供给配置详情卡片的 NLB 视图（合并数据库记录与云端实时状态）
 type Bandwidth500PoolView struct {
 	ID                string `json:"id"`
 	NlbID             string `json:"nlbId"`

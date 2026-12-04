@@ -18,15 +18,15 @@ import (
 	"github.com/oracle/oci-go-sdk/v65/networkloadbalancer"
 )
 
-// oci_bandwidth_pool.go — 「先建 ELB，后分配给机器」的受管共享 NLB 池。
+// oci_bandwidth_pool.go — 「先建 NLB，后分配给机器」的受管共享 NLB 池。
 //
-// 500Mbps 依赖 NAT 网关 + 网络负载均衡器（OCI NLB，控制台称 ELB）。此前只能在实例上点
+// 500Mbps 依赖 NAT 网关 + OCI 网络负载均衡器（Network Load Balancer，NLB）。此前只能在实例上点
 // 「开启500Mbps」时由编排流程顺带创建 NLB，配额紧张或想提前备料时没有入口。
 // 这里把 NLB 抽成可独立存在的池资源：
 //   - 创建：不绑定实例，按 VCN/子网建好共享 NLB 并打上受管标签，状态 available；
 //   - 分配：把某个 available 的 NLB 交给实例开启流程复用（不再新建 NLB），状态 assigned；
 //   - 解绑：实例关闭 500Mbps 且无其他成员时，自动回到 available；
-//   - 删除：仅允许删除无任何成员引用的 ELB。
+//   - 删除：仅允许删除无任何成员引用的 NLB。
 
 // 池记录状态
 const (
@@ -37,14 +37,14 @@ const (
 	PoolStatusFailed       = "failed"       // 创建过程中失败
 )
 
-// CreatePoolRequest 创建独立 ELB 请求
+// CreatePoolRequest 创建独立 NLB 请求
 type CreatePoolRequest struct {
 	VcnID    string `json:"vcnId"`
 	SubnetID string `json:"subnetId"`
 	NlbName  string `json:"nlbName"`
 }
 
-// ListNlbPools 列出当前配置下由面板管理的 ELB（合并云端实时状态与本地池记录）
+// ListNlbPools 列出当前配置下由面板管理的 NLB（合并云端实时状态与本地池记录）
 func (s *Bandwidth500Service) ListNlbPools(ctx context.Context, user *models.OciUser) ([]models.Bandwidth500PoolView, error) {
 	nlbClient, err := s.ociService.GetNetworkLoadBalancerClient(user)
 	if err != nil {
@@ -156,7 +156,7 @@ func (s *Bandwidth500Service) ListNlbPools(ctx context.Context, user *models.Oci
 
 		// 成员统计：以真正处于 enabled 的绑定为准，并剔除实例已被删除的残留绑定。
 		// 实例可能在面板外被删除/终止，云端不会通知我们，所以「已分配」「成员 N 台」
-		// 必须按实例是否真实存在重算，否则 ELB 会被永久占住。
+		// 必须按实例是否真实存在重算，否则 NLB 会被永久占住。
 		aliveCount, deadBindings := s.memberBreakdown(nlbID, live)
 		view.MemberCount = aliveCount
 		ownerFromTag := tags[tagInstanceKey]
@@ -202,7 +202,7 @@ func (s *Bandwidth500Service) ListNlbPools(ctx context.Context, user *models.Oci
 	}
 
 	// 库中存在、但 active 列表里没有的记录：可能正在创建、刚创建完或确实已丢失。
-	// 不能一律标记「云端丢失」，否则新建 ELB 后页面会先闪出误导性的丢失提示。
+	// 不能一律标记「云端丢失」，否则新建 NLB 后页面会先闪出误导性的丢失提示。
 	var orphans []models.Bandwidth500Pool
 	if dbErr := database.GetDB().Where("user_id = ?", user.ID).Find(&orphans).Error; dbErr == nil {
 		for _, pool := range orphans {
@@ -242,10 +242,10 @@ func (s *Bandwidth500Service) ListNlbPools(ctx context.Context, user *models.Oci
 	return views, nil
 }
 
-// CreateNlbPool 按 VCN 预建一个受管共享 ELB（不绑定实例、不建立后端与监听器）
+// CreateNlbPool 按 VCN 预建一个受管共享 NLB（不绑定实例、不建立后端与监听器）
 func (s *Bandwidth500Service) CreateNlbPool(ctx context.Context, user *models.OciUser, req CreatePoolRequest) (*models.Bandwidth500PoolView, error) {
 	if strings.TrimSpace(req.VcnID) == "" {
-		return nil, fmt.Errorf("请选择 ELB 所属 VCN")
+		return nil, fmt.Errorf("请选择 NLB 所属 VCN")
 	}
 
 	vnClient, err := s.ociService.GetVirtualNetworkClient(user)
@@ -345,7 +345,7 @@ func (s *Bandwidth500Service) CreateNlbPool(ctx context.Context, user *models.Oc
 		}
 		if err != nil {
 			record.Status = PoolStatusFailed
-			record.LastError = fmt.Sprintf("ELB 已创建，但等待公网地址失败: %v", err)
+			record.LastError = fmt.Sprintf("NLB 已创建，但等待公网地址失败: %v", err)
 			_ = database.GetDB().Save(&record).Error
 			return
 		}
@@ -371,7 +371,7 @@ func (s *Bandwidth500Service) CreateNlbPool(ctx context.Context, user *models.Oc
 	}, nil
 }
 
-// poolProvisionGrace 新建 ELB 在云端尚未进入 active 列表时的宽限时间。
+// poolProvisionGrace 新建 NLB 在云端尚未进入 active 列表时的宽限时间。
 // 期间即使 active 列表或 Get 查不到，也只显示「创建中」，不误判为云端丢失。
 const poolProvisionGrace = 15 * time.Minute
 
@@ -382,7 +382,7 @@ func withinPoolGrace(createdAt time.Time) bool {
 	return time.Since(createdAt) < poolProvisionGrace
 }
 
-// resolvePendingPool 处理「本地有池记录、但 active 列表里没有」的 ELB：
+// resolvePendingPool 处理「本地有池记录、但 active 列表里没有」的 NLB：
 // 正在创建 / 刚创建完 / 确实丢失 三种情况必须区分，避免新建后页面闪现「云端丢失」。
 func (s *Bandwidth500Service) resolvePendingPool(ctx context.Context, nlbClient networkloadbalancer.NetworkLoadBalancerClient, pool models.Bandwidth500Pool, view models.Bandwidth500PoolView) models.Bandwidth500PoolView {
 	view.CanDelete = false
@@ -437,15 +437,15 @@ func (s *Bandwidth500Service) resolvePendingPool(ctx context.Context, nlbClient 
 	return view
 }
 
-// DeleteNlbPool 删除一个未分配（无任何 enabled 成员）的受管 ELB
+// DeleteNlbPool 删除一个未分配（无任何 enabled 成员）的受管 NLB
 func (s *Bandwidth500Service) DeleteNlbPool(ctx context.Context, user *models.OciUser, nlbID string) error {
 	if strings.TrimSpace(nlbID) == "" {
-		return fmt.Errorf("缺少 ELB 标识")
+		return fmt.Errorf("缺少 NLB 标识")
 	}
-	// 只有存活实例才算占用；指向已删除实例的残留绑定不能阻止清理，否则 ELB 永远删不掉
+	// 只有存活实例才算占用；指向已删除实例的残留绑定不能阻止清理，否则 NLB 永远删不掉
 	live := newInstanceLiveness(s, user)
 	if aliveCount, _ := s.memberBreakdown(nlbID, live); aliveCount > 0 {
-		return fmt.Errorf("该 ELB 仍被实例占用，请先在实例上关闭 500Mbps")
+		return fmt.Errorf("该 NLB 仍被实例占用，请先在实例上关闭 500Mbps")
 	}
 
 	nlbClient, err := s.ociService.GetNetworkLoadBalancerClient(user)
@@ -460,7 +460,7 @@ func (s *Bandwidth500Service) DeleteNlbPool(ctx context.Context, user *models.Oc
 	case err == nil:
 		tags := detail.FreeformTags
 		if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
-			return fmt.Errorf("只能删除由面板创建或纳管的 ELB")
+			return fmt.Errorf("只能删除由面板创建或纳管的 NLB")
 		}
 		if _, err := nlbClient.DeleteNetworkLoadBalancer(ctx, networkloadbalancer.DeleteNetworkLoadBalancerRequest{
 			NetworkLoadBalancerId: &nlbID,
@@ -486,7 +486,7 @@ func (s *Bandwidth500Service) DeleteNlbPool(ctx context.Context, user *models.Oc
 	return nil
 }
 
-// findAvailablePool 返回本配置中同 VCN 的首个待分配 ELB
+// findAvailablePool 返回本配置中同 VCN 的首个待分配 NLB
 func (s *Bandwidth500Service) findAvailablePool(userID, vcnID string) string {
 	var pools []models.Bandwidth500Pool
 	_ = database.GetDB().
@@ -510,7 +510,7 @@ func (s *Bandwidth500Service) acquireSharedNlb(ctx context.Context, user *models
 		return s.resolvePoolNlb(ctx, user, nlbClient, vcnID, preferredNlbID)
 	}
 
-	// 优先复用本配置中已建好但尚未分配的 ELB（优先同 VCN）
+	// 优先复用本配置中已建好但尚未分配的 NLB（优先同 VCN）
 	var pools []models.Bandwidth500Pool
 	_ = database.GetDB().
 		Where("user_id = ? AND status = ? AND mode = ?", user.ID, PoolStatusAvailable, ModeSharedPorts).
@@ -539,7 +539,7 @@ func (s *Bandwidth500Service) acquireSharedNlb(ctx context.Context, user *models
 func (s *Bandwidth500Service) resolvePoolNlb(ctx context.Context, user *models.OciUser, nlbClient networkloadbalancer.NetworkLoadBalancerClient, vcnID, nlbID string) (string, string, error) {
 	vnClient, err := s.ociService.GetVirtualNetworkClient(user)
 	if err != nil {
-		return "", "", fmt.Errorf("无法校验 ELB %s 所属 VCN: %w", nlbID, err)
+		return "", "", fmt.Errorf("无法校验 NLB %s 所属 VCN: %w", nlbID, err)
 	}
 	detail, err := s.fetchNlbSameVcn(ctx, vnClient, nlbClient, nlbID, vcnID)
 	if err != nil {
@@ -547,31 +547,31 @@ func (s *Bandwidth500Service) resolvePoolNlb(ctx context.Context, user *models.O
 	}
 	tags := detail.FreeformTags
 	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
-		return "", "", fmt.Errorf("ELB %s 不是由面板创建的受管负载均衡器", nlbID)
+		return "", "", fmt.Errorf("NLB %s 不是由面板创建的受管负载均衡器", nlbID)
 	}
 	live := newInstanceLiveness(s, user)
 	if tags[tagModeKey] == ModeDedicated {
-		// 独享 ELB 只有在无存活成员时才允许自动降级为共享池；
-		// 实例被删掉后留在云端的那台 ELB 正是这种情况，回收后可直接复用。
+		// 独享 NLB 只有在无存活成员时才允许自动降级为共享池；
+		// 实例被删掉后留在云端的那台 NLB 正是这种情况，回收后可直接复用。
 		aliveCount, _ := s.memberBreakdown(nlbID, live)
 		owner := tags[tagInstanceKey]
 		if aliveCount > 0 || (owner != "" && live.alive(owner)) {
-			return "", "", fmt.Errorf("ELB %s 处于独享全端口模式且仍被实例占用，无法加入共享池", nlbID)
+			return "", "", fmt.Errorf("NLB %s 处于独享全端口模式且仍被实例占用，无法加入共享池", nlbID)
 		}
 		if err := s.convertDedicatedNlbToShared(ctx, nlbClient, nlbID, vcnID); err != nil {
-			return "", "", fmt.Errorf("ELB %s 转换为共享模式失败: %w", nlbID, err)
+			return "", "", fmt.Errorf("NLB %s 转换为共享模式失败: %w", nlbID, err)
 		}
 	}
 	publicIP := getPublicIPFromNlbAddresses(detail.IpAddresses)
 	if publicIP == "" {
-		return "", "", fmt.Errorf("ELB %s 暂无公网 IP，无法作为共享访问入口", nlbID)
+		return "", "", fmt.Errorf("NLB %s 暂无公网 IP，无法作为共享访问入口", nlbID)
 	}
-	// 清掉指向已删除实例的残留绑定，避免它们继续占住 ELB
+	// 清掉指向已删除实例的残留绑定，避免它们继续占住 NLB
 	s.purgeDeadBindings(user, nlbID, live)
 	return nlbID, publicIP, nil
 }
 
-// markPoolAssigned 实例开启成功后把 ELB 池记录标记为已分配；
+// markPoolAssigned 实例开启成功后把 NLB 池记录标记为已分配；
 // 若该 NLB 原先不在池中（如历史共享池或被自动升级的独享 NLB），补建一条 adopted 记录。
 func (s *Bandwidth500Service) markPoolAssigned(user *models.OciUser, nlbID, instanceID, vcnID string) {
 	if nlbID == "" {
@@ -704,7 +704,7 @@ func (s *Bandwidth500Service) pickPublicSubnet(ctx context.Context, vnClient cor
 		return "", fmt.Errorf("failed to list subnets: %w", err)
 	}
 	if len(subnets) == 0 {
-		return "", fmt.Errorf("该 VCN 下没有可用子网，无法创建 ELB")
+		return "", fmt.Errorf("该 VCN 下没有可用子网，无法创建 NLB")
 	}
 	for _, sub := range subnets {
 		if sub.Id == nil {
@@ -718,7 +718,7 @@ func (s *Bandwidth500Service) pickPublicSubnet(ctx context.Context, vnClient cor
 	if subnets[0].Id != nil {
 		return *subnets[0].Id, nil
 	}
-	return "", fmt.Errorf("该 VCN 下没有可用子网，无法创建 ELB")
+	return "", fmt.Errorf("该 VCN 下没有可用子网，无法创建 NLB")
 }
 
 func (s *Bandwidth500Service) poolIDForVcn(vcnID string) string {
@@ -757,7 +757,7 @@ func derefString(s *string) string {
 
 // instanceLiveness 判断绑定或标签引用的实例是否仍然存在。
 // 404 视为已删除；其它错误（权限、限流、网络波动）保守视为存活，
-// 宁可暂时显示占用，也不要把在线 ELB 误判成孤儿后回收。
+// 宁可暂时显示占用，也不要把在线 NLB 误判成孤儿后回收。
 type instanceLiveness struct {
 	svc   *OCIService
 	user  *models.OciUser
@@ -787,7 +787,7 @@ func (l *instanceLiveness) alive(instanceID string) bool {
 
 // memberBreakdown 统计真正存活的成员，并返回指向已删除实例的残留绑定。
 // 残留包括 enabled 与 env 中途失败（repair_required/enabling）的记录：
-// 实例已经不存在，这些记录不可能再恢复到可用状态，只会占住 ELB。
+// 实例已经不存在，这些记录不可能再恢复到可用状态，只会占住 NLB。
 func (s *Bandwidth500Service) memberBreakdown(nlbID string, live *instanceLiveness) (int, []models.Bandwidth500Binding) {
 	var bindings []models.Bandwidth500Binding
 	if err := database.GetDB().Where("nlb_id = ?", nlbID).
@@ -824,7 +824,7 @@ func (s *Bandwidth500Service) firstLiveEnabledMember(nlbID string, live *instanc
 	return ""
 }
 
-// purgeDeadBindings 删除指向已删除实例的绑定，避免残留记录继续占住 ELB
+// purgeDeadBindings 删除指向已删除实例的绑定，避免残留记录继续占住 NLB
 func (s *Bandwidth500Service) purgeDeadBindings(user *models.OciUser, nlbID string, live *instanceLiveness) []models.Bandwidth500Binding {
 	if live == nil {
 		live = newInstanceLiveness(s, user)
@@ -836,12 +836,12 @@ func (s *Bandwidth500Service) purgeDeadBindings(user *models.OciUser, nlbID stri
 	return dead
 }
 
-// ReclaimNlbPool 回收「归属实例已被删除」的 ELB：清理残留监听器与绑定，
-// 移除实例归属标签，让 ELB 回到可重新分配的状态。
+// ReclaimNlbPool 回收「归属实例已被删除」的 NLB：清理残留监听器与绑定，
+// 移除实例归属标签，让 NLB 回到可重新分配的状态。
 // 仍有任一存活实例占用时拒绝，避免打断在线流量；模式（共享/独享）保持不变。
 func (s *Bandwidth500Service) ReclaimNlbPool(ctx context.Context, user *models.OciUser, nlbID string) error {
 	if strings.TrimSpace(nlbID) == "" {
-		return fmt.Errorf("缺少 ELB 标识")
+		return fmt.Errorf("缺少 NLB 标识")
 	}
 	nlbClient, err := s.ociService.GetNetworkLoadBalancerClient(user)
 	if err != nil {
@@ -853,23 +853,23 @@ func (s *Bandwidth500Service) ReclaimNlbPool(ctx context.Context, user *models.O
 	if err != nil {
 		if isNotFoundError(err) {
 			s.deletePoolRecord(nlbID)
-			return fmt.Errorf("云端 ELB 已不存在，已清理本地记录")
+			return fmt.Errorf("云端 NLB 已不存在，已清理本地记录")
 		}
 		return ClassifyOCIError(err)
 	}
 	tags := detail.FreeformTags
 	if tags == nil || tags[tagManagedKey] != tagManagedVal || tags[tagFeatureKey] != tagFeatureVal {
-		return fmt.Errorf("只能回收由面板创建或纳管的 ELB")
+		return fmt.Errorf("只能回收由面板创建或纳管的 NLB")
 	}
 
 	live := newInstanceLiveness(s, user)
 	aliveCount, dead := s.memberBreakdown(nlbID, live)
 	owner := tags[tagInstanceKey]
 	if aliveCount > 0 || (owner != "" && live.alive(owner)) {
-		return fmt.Errorf("该 ELB 仍被存活实例占用，请先在实例上关闭 500Mbps")
+		return fmt.Errorf("该 NLB 仍被存活实例占用，请先在实例上关闭 500Mbps")
 	}
 	if len(dead) == 0 && (owner == "" || live.alive(owner)) {
-		return fmt.Errorf("该 ELB 没有需要回收的归属")
+		return fmt.Errorf("该 NLB 没有需要回收的归属")
 	}
 
 	// 残留监听器/后端集合尽力清理，失败不阻塞归属回收
@@ -895,10 +895,10 @@ func (s *Bandwidth500Service) ReclaimNlbPool(ctx context.Context, user *models.O
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("清理 ELB 归属标签失败: %w", ClassifyOCIError(err))
+			return fmt.Errorf("清理 NLB 归属标签失败: %w", ClassifyOCIError(err))
 		}
 		if err := s.waitForWorkRequest(ctx, nlbClient, resp.OpcWorkRequestId); err != nil {
-			return fmt.Errorf("清理 ELB 归属标签未完成: %w", err)
+			return fmt.Errorf("清理 NLB 归属标签未完成: %w", err)
 		}
 	}
 
@@ -953,10 +953,10 @@ func (s *Bandwidth500Service) convertDedicatedNlbToShared(ctx context.Context, n
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("更新 ELB 共享池标签失败: %w", ClassifyOCIError(err))
+		return fmt.Errorf("更新 NLB 共享池标签失败: %w", ClassifyOCIError(err))
 	}
 	if err := s.waitForWorkRequest(ctx, nlbClient, resp.OpcWorkRequestId); err != nil {
-		return fmt.Errorf("更新 ELB 共享池标签未完成: %w", err)
+		return fmt.Errorf("更新 NLB 共享池标签未完成: %w", err)
 	}
 	return nil
 }

@@ -58,8 +58,8 @@ export interface Bandwidth500Summary {
   canMigrateToShared?: boolean
 }
 
-/** 500Mbps 所用 ELB（OCI 网络负载均衡器）池记录。 */
-export interface ElbPoolItem {
+/** 500Mbps 所用 NLB（OCI 网络负载均衡器）池记录。 */
+export interface NlbPoolItem {
   id: string
   nlbId: string
   nlbName: string
@@ -298,11 +298,11 @@ export const ociApi = {
   trafficData: (req: { configId: string; instanceId: string; vnicId: string; startTime: string; endTime: string }) =>
     post<TrafficData>('/oci/traffic/data', req),
 
-  elbList: (configId: string) => post<ElbPoolItem[]>('/oci/elb/list', { configId }),
-  elbCreate: (req: { configId: string; vcnId: string; subnetId?: string; nlbName?: string }) =>
-    post<ElbPoolItem>('/oci/elb/create', req),
-  elbDelete: (req: { configId: string; nlbId: string }) => post('/oci/elb/delete', req),
-  elbReclaim: (req: { configId: string; nlbId: string }) => post('/oci/elb/reclaim', req)
+  nlbList: (configId: string) => post<NlbPoolItem[]>('/oci/nlb/list', { configId }),
+  nlbCreate: (req: { configId: string; vcnId: string; subnetId?: string; nlbName?: string }) =>
+    post<NlbPoolItem>('/oci/nlb/create', req),
+  nlbDelete: (req: { configId: string; nlbId: string }) => post('/oci/nlb/delete', req),
+  nlbReclaim: (req: { configId: string; nlbId: string }) => post('/oci/nlb/reclaim', req)
 }
 
 /** VCN 安全规则相关接口（独立分组）。 */

@@ -53,5 +53,5 @@ export type {
   SecurityListData,
   SecurityRule,
   AddSecurityRuleReq,
-  ElbPoolItem
+  NlbPoolItem
 } from './oci'

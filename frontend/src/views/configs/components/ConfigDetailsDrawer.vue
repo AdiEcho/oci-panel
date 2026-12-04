@@ -20,7 +20,7 @@ import CloudShellModal from './CloudShellModal.vue'
 import VolumeEditModal from './VolumeEditModal.vue'
 import SecurityListModal from './SecurityListModal.vue'
 import CreateVcnModal from './CreateVcnModal.vue'
-import ElbPoolCard from './ElbPoolCard.vue'
+import NlbPoolCard from './NlbPoolCard.vue'
 
 // 配置详情抽屉（C7 从 Configs.vue 抽出）：承载详情数据加载、5 个标签页、用户管理、实例操作、
 // 流量查询与 4 个子组件弹窗。逻辑由 Configs.vue 原样迁移（加载时序、懒加载 watch、刷新派发不变），
@@ -503,8 +503,8 @@ const onInstanceCreated = () => {
               <!-- VCNs Tab -->
               <div v-show="activeTab === 'vcns'" class="space-y-6">
                 <VcnsTab :vcns="tabVCNs" :loading="loadingTab" @security="openSecurityList" @create="openCreateVcn" />
-                <!-- 500Mbps 所用 ELB：可先创建、后分配给实例 -->
-                <ElbPoolCard :user-id="configDetails.userId" />
+                <!-- 500Mbps 所用 NLB：可先创建、后分配给实例 -->
+                <NlbPoolCard :user-id="configDetails.userId" />
               </div>
 
               <!-- Traffic Tab -->
