@@ -692,7 +692,7 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
             </>
           ) : null}
 
-          <DialogFooter className="flex-row justify-end border-t border-border p-4">
+          <DialogFooter className="mx-0 mb-0 flex-row items-center justify-end gap-2 rounded-b-xl border-t border-border bg-muted/30 p-4">
             <Button variant="outline" onClick={() => onOpenChange(false)}>
               关闭
             </Button>
