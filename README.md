@@ -17,22 +17,19 @@
 ## 截图预览
 
 ### 仪表盘
-![仪表盘](./screenshots/1.jpg)
+![仪表盘](./screenshots/1.png)
 
 ### 配置管理
-![实例管理](./screenshots/2.jpg)
+![实例管理](./screenshots/2.png)
 
 ### 密钥配置
-![密钥配置](./screenshots/4.jpg)
+![密钥配置](./screenshots/3.png)
 
 ### 任务管理
-![任务管理](./screenshots/3.jpg)
+![任务管理](./screenshots/4.png)
 
-### 预设配置
-![预设配置](./screenshots/5.jpg)
-
-### 实例设置
-![系统设置](./screenshots/6.jpg)
+### 配置详情
+![详情设置](./screenshots/5.png)
 
 ## 技术栈
 
