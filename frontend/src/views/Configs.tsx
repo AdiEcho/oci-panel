@@ -4,6 +4,7 @@ import {
   Check,
   Folder,
   FolderPlus,
+  Info,
   MoreHorizontal,
   Network,
   Pencil,
@@ -828,6 +829,15 @@ export function Configs() {
                     <div className="flex items-center justify-end gap-0.5">
                       <Button
                         variant="ghost"
+                        size="sm"
+                        className="gap-1.5 px-2 text-[12px] text-muted-foreground hover:text-foreground"
+                        onClick={() => viewConfigDetails(config)}
+                      >
+                        <Info />
+                        详情
+                      </Button>
+                      <Button
+                        variant="ghost"
                         size="icon-sm"
                         aria-label="创建实例"
                         title="创建实例"
@@ -842,6 +852,10 @@ export function Configs() {
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
+                          <DropdownMenuItem onSelect={() => viewConfigDetails(config)}>
+                            <Info />
+                            查看详情
+                          </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => void editConfig(config)}>
                             <Pencil />
                             编辑配置

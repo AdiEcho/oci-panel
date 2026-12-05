@@ -56,9 +56,9 @@ const TABS = [
   { key: 'volumes', label: '引导卷', icon: HardDrive },
   { key: 'vcns', label: 'VCN网络', icon: Network },
   { key: 'traffic', label: '流量统计', icon: BarChart3 },
-  { key: 'backups', label: '系统盘备份', icon: Archive },
+  { key: 'backups', label: '备份', hint: '系统盘备份', icon: Archive },
   { key: 'objectStorage', label: '对象存储', icon: Box },
-  { key: 'mysql', label: 'MySQL HeatWave', icon: Database }
+  { key: 'mysql', label: 'MySQL', hint: 'MySQL HeatWave', icon: Database }
 ] as const
 
 type TabKey = (typeof TABS)[number]['key']
@@ -653,7 +653,7 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
                   onValueChange={value => {
                     if (value) setActiveTab(value as TabKey)
                   }}
-                  className="w-full flex-wrap justify-start gap-1"
+                  className="w-full flex-nowrap justify-start gap-1 overflow-x-auto pb-1"
                 >
                   {TABS.map(tab => {
                     const Icon = tab.icon
@@ -661,7 +661,9 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
                       <ToggleGroupItem
                         key={tab.key}
                         value={tab.key}
-                        className="gap-1.5 px-2 text-[12px] text-muted-foreground data-[state=on]:bg-muted data-[state=on]:text-foreground"
+                        title={'hint' in tab ? tab.hint : tab.label}
+                        aria-label={'hint' in tab ? tab.hint : tab.label}
+                        className="shrink-0 gap-1.5 whitespace-nowrap px-2 text-[12px] text-muted-foreground data-[state=on]:bg-muted data-[state=on]:text-foreground"
                       >
                         <Icon />
                         {tab.label}
