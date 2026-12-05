@@ -137,19 +137,6 @@ docker compose up -d
 
 Nginx 反代 WebSocket 时需转发 `Upgrade` 和 `Connection` 请求头。
 
-### 自动构建镜像（CircleCI）
-
-`.circleci/config.yml` 在每次 push 时构建 `linux/amd64` 与 `linux/arm64` 并推送 `adiecho/oci-panel:latest`。
-
-使用前需在 CircleCI 项目的 **Environment Variables** 中添加：
-
-| 变量名 | 说明 |
-|--------|------|
-| `DOCKERHUB_USERNAME` | Docker Hub 用户名 |
-| `DOCKERHUB_TOKEN` | Docker Hub Access Token（Read & Write） |
-
-建议在 **Project Settings → Advanced** 开启 *Auto-cancel redundant workflows*，防止旧提交的构建覆盖 `latest` 标签。
-
 ## 开发
 
 ### 前端
