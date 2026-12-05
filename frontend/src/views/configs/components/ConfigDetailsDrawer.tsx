@@ -26,7 +26,6 @@ import {
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
@@ -56,9 +55,9 @@ const TABS = [
   { key: 'volumes', label: '引导卷', icon: HardDrive },
   { key: 'vcns', label: 'VCN网络', icon: Network },
   { key: 'traffic', label: '流量统计', icon: BarChart3 },
-  { key: 'backups', label: '备份', hint: '系统盘备份', icon: Archive },
+  { key: 'backups', label: '系统盘备份', icon: Archive },
   { key: 'objectStorage', label: '对象存储', icon: Box },
-  { key: 'mysql', label: 'MySQL', hint: 'MySQL HeatWave', icon: Database }
+  { key: 'mysql', label: 'MySQL HeatWave', icon: Database }
 ] as const
 
 type TabKey = (typeof TABS)[number]['key']
@@ -629,15 +628,13 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
 
   return (
     <>
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent
-          side="right"
-          className="flex w-full flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[720px]"
-        >
-          <SheetHeader className="border-b border-border p-5 pr-14">
-            <SheetTitle>配置详情</SheetTitle>
-            <SheetDescription className="truncate font-mono text-[11.5px]">{subtitle}</SheetDescription>
-          </SheetHeader>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="w-[min(1120px,calc(100vw-3rem))] max-w-none gap-0 overflow-hidden p-0 sm:max-w-none">
+          <div className="flex max-h-[min(88dvh,940px)] min-h-0 flex-col">
+            <DialogHeader className="border-b border-border p-5 pr-14">
+              <DialogTitle>配置详情</DialogTitle>
+              <DialogDescription className="truncate font-mono text-[11.5px]">{subtitle}</DialogDescription>
+            </DialogHeader>
 
           {loadingDetails ? (
             <div className="flex flex-1 items-center justify-center py-12">
@@ -661,8 +658,6 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
                       <ToggleGroupItem
                         key={tab.key}
                         value={tab.key}
-                        title={'hint' in tab ? tab.hint : tab.label}
-                        aria-label={'hint' in tab ? tab.hint : tab.label}
                         className="shrink-0 gap-1.5 whitespace-nowrap px-2 text-[12px] text-muted-foreground data-[state=on]:bg-muted data-[state=on]:text-foreground"
                       >
                         <Icon />
@@ -697,13 +692,14 @@ export function ConfigDetailsDrawer({ config, open, onOpenChange }: ConfigDetail
             </>
           ) : null}
 
-          <SheetFooter className="flex-row justify-end border-t border-border">
+          <DialogFooter className="flex-row justify-end border-t border-border p-4">
             <Button variant="outline" onClick={() => onOpenChange(false)}>
               关闭
             </Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
+          </DialogFooter>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={showEditUser}

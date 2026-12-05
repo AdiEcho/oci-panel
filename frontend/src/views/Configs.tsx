@@ -838,12 +838,12 @@ export function Configs() {
                       </Button>
                       <Button
                         variant="ghost"
-                        size="icon-sm"
-                        aria-label="创建实例"
-                        title="创建实例"
+                        size="sm"
+                        className="gap-1.5 px-2 text-[12px] text-muted-foreground hover:text-foreground"
                         onClick={() => createInstance(config)}
                       >
                         <Plus />
+                        创建实例
                       </Button>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
