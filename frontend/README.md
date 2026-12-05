@@ -1,5 +1,11 @@
-# Vue 3 + TypeScript + Vite
+# OCI Panel · 前端
 
-This template should help get you started developing with Vue 3 and TypeScript in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+React 19 + TypeScript + Vite + Tailwind CSS 4 + [glisse](https://www.npmjs.com/package/glisse)（Liquid Glass 组件库）构建的本机 OCI 控制台界面。
 
-Learn more about the recommended Project Setup and IDE Support in the [Vue Docs TypeScript Guide](https://vuejs.org/guide/typescript/overview.html#project-setup).
+## 命令
+
+- `npm run dev` — 开发服务器（`/api` 与 `/ws` 代理到 `localhost:8999`）
+- `npm run build` — 类型检查并输出到 `dist/`，由 Go 后端静态托管
+- `npm run typecheck` — 仅类型检查
+
+界面文案为中文，设计取向为近黑控制台 + 单一朱红信号色，玻璃只用于导航、工具栏、弹窗与状态面板。
