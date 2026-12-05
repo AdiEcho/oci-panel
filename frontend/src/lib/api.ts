@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { toast } from '@/composables/useToast'
+import { toast } from '@/lib/toast'
 
 declare module 'axios' {
   interface AxiosRequestConfig {

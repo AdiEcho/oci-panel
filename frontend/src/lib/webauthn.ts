@@ -1,6 +1,6 @@
 import type { SerializedCredential } from '@/api/passkey'
 
-// WebAuthn 前端工具（C8）：集中编解码与凭证序列化，消除 Login.vue / Settings.vue 的重复实现。
+// WebAuthn 前端工具（C8）：集中编解码与凭证序列化，供登录与系统设置共用。
 // SerializedCredential 的形状是与后端 /passkey/finish* 的约定（定义在 api 层），此处仅做类型引用（编译期擦除）。
 
 /** base64url 字符串 → ArrayBuffer。WebAuthn 选项里的 challenge / id / user.id 等均为 base64url 编码。 */
