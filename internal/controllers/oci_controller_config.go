@@ -78,6 +78,7 @@ func (oc *OciController) UserPage(c *gin.Context) {
 			TenantCreateTime: tenantCreateTime,
 			OciTenantID:      user.OciTenantID,
 			OciRegion:        user.OciRegion,
+			Enabled:          user.Enabled,
 			CreateTime:       user.CreateTime.Format("2006-01-02 15:04:05"),
 			InstanceCount:    0,
 			RunningInstances: 0,
@@ -142,6 +143,7 @@ type AddCfgRequest struct {
 	OciKeyPath     string `json:"ociKeyPath" binding:"required"`
 	ProxyID        string `json:"proxyId"`
 	GroupID        string `json:"groupId"`
+	Enabled        *bool  `json:"enabled"` // 缺省视为启用，兼容旧版前端
 }
 
 func (oc *OciController) AddCfg(c *gin.Context) {
@@ -202,7 +204,11 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		OciKeyPath:     req.OciKeyPath,
 		ProxyID:        proxyID,
 		GroupID:        strings.TrimSpace(req.GroupID),
+		Enabled:        true,
 		CreateTime:     time.Now(),
+	}
+	if req.Enabled != nil {
+		user.Enabled = *req.Enabled
 	}
 	if !configGroupExists(user.GroupID) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "分组不存在"))
@@ -237,6 +243,13 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to create user"))
 		return
 	}
+	// GORM 对有 default 标签的零值字段会走数据库默认值，停用状态需显式落库。
+	if !user.Enabled {
+		if err := database.GetDB().Model(&models.OciUser{}).Where("id = ?", user.ID).Update("enabled", false).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to save enabled state"))
+			return
+		}
+	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Configuration added successfully"))
 }
@@ -247,6 +260,7 @@ type UpdateCfgNameRequest struct {
 	OciKeyPath string  `json:"ociKeyPath"`
 	ProxyID    *string `json:"proxyId"`
 	GroupID    *string `json:"groupId"`
+	Enabled    *bool   `json:"enabled"`
 }
 
 func (oc *OciController) UpdateCfgName(c *gin.Context) {
@@ -298,6 +312,10 @@ func (oc *OciController) UpdateCfgName(c *gin.Context) {
 		updates["group_id"] = groupID
 	}
 
+	if req.Enabled != nil {
+		updates["enabled"] = *req.Enabled
+	}
+
 	if err := database.GetDB().Model(&models.OciUser{}).Where("id = ?", req.ID).Updates(updates).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to update"))
 		return
@@ -305,6 +323,36 @@ func (oc *OciController) UpdateCfgName(c *gin.Context) {
 	oc.ociService.InvalidateClientCache(req.ID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Updated successfully"))
+}
+
+type UpdateCfgEnabledRequest struct {
+	ID      string `json:"id" binding:"required"`
+	Enabled bool   `json:"enabled"`
+}
+
+// UpdateCfgEnabled 切换配置启用状态。停用后后台自动刷新和自动任务不再使用该配置。
+func (oc *OciController) UpdateCfgEnabled(c *gin.Context) {
+	var req UpdateCfgEnabledRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
+		return
+	}
+
+	result := database.GetDB().Model(&models.OciUser{}).Where("id = ?", req.ID).Update("enabled", req.Enabled)
+	if result.Error != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to update enabled state"))
+		return
+	}
+	if result.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, models.ErrorResponse(404, "Configuration not found"))
+		return
+	}
+
+	msg := "配置已启用"
+	if !req.Enabled {
+		msg = "配置已停用"
+	}
+	c.JSON(http.StatusOK, models.SuccessResponse(nil, msg))
 }
 
 type RemoveCfgRequest struct {

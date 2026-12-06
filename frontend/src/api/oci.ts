@@ -15,6 +15,7 @@ export interface ConfigItem {
   proxyName?: string
   groupId?: string
   groupName?: string
+  enabled?: boolean
   instanceCount?: number
   runningInstances?: number
 }
@@ -284,9 +285,11 @@ export const ociApi = {
     ociKeyPath: string
     proxyId?: string
     groupId?: string
+    enabled?: boolean
   }) => post('/oci/addCfg', req),
-  updateCfgName: (req: { id: string; username: string; ociKeyPath?: string; proxyId?: string; groupId?: string }) =>
+  updateCfgName: (req: { id: string; username: string; ociKeyPath?: string; proxyId?: string; groupId?: string; enabled?: boolean }) =>
     post('/oci/updateCfgName', req),
+  updateCfgEnabled: (req: { id: string; enabled: boolean }) => post('/oci/updateCfgEnabled', req),
   removeCfg: (ids: string[]) => post('/oci/removeCfg', { ids }),
 
   details: (configId: string) => post<ConfigDetails>('/oci/details', { configId }),

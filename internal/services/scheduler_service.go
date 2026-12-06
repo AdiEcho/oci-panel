@@ -89,7 +89,7 @@ func (s *SchedulerService) checkAndRunTask() {
 
 	db := database.GetDB()
 	var configs []models.OciUser
-	db.Find(&configs)
+	db.Where("enabled = ?", true).Find(&configs)
 
 	if len(configs) == 0 {
 		return
@@ -113,6 +113,17 @@ func (s *SchedulerService) checkAndRunTask() {
 }
 
 func (s *SchedulerService) updateAllCaches(configs []models.OciUser) {
+	enabled := make([]models.OciUser, 0, len(configs))
+	for _, cfg := range configs {
+		if cfg.Enabled {
+			enabled = append(enabled, cfg)
+		}
+	}
+	configs = enabled
+	if len(configs) == 0 {
+		return
+	}
+
 	rand.Shuffle(len(configs), func(i, j int) {
 		configs[i], configs[j] = configs[j], configs[i]
 	})
@@ -325,7 +336,7 @@ func (s *SchedulerService) GetConfigCache(configID string) (*models.OciConfigCac
 func (s *SchedulerService) RefreshAllCaches() {
 	db := database.GetDB()
 	var configs []models.OciUser
-	db.Find(&configs)
+	db.Where("enabled = ?", true).Find(&configs)
 
 	if len(configs) > 0 {
 		go s.updateAllCaches(configs)

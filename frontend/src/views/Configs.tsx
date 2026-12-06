@@ -38,6 +38,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
@@ -183,7 +184,7 @@ export function Configs() {
   const [uploadedFile, setUploadedFile] = useState<File | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const [form, setForm] = useState({ username: '', configContent: '', proxyId: NONE, groupId: NONE })
+  const [form, setForm] = useState({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
   const [instanceForm, setInstanceForm] = useState<InstanceForm>(EMPTY_INSTANCE_FORM)
   const [sshKeys, setSSHKeys] = useState<KeyItem[]>([])
   const [presets, setPresets] = useState<Preset[]>([])
@@ -301,7 +302,7 @@ export function Configs() {
   const closeModal = () => {
     setAddOpen(false)
     setEditing(null)
-    setForm({ username: '', configContent: '', proxyId: NONE, groupId: NONE })
+    setForm({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
     setUploadedFile(null)
   }
 
@@ -311,7 +312,8 @@ export function Configs() {
       username: config.username,
       configContent: `user=${config.ociUserId || ''}\nfingerprint=${config.ociFingerprint || ''}\ntenancy=${config.ociTenantId || ''}\nregion=${config.ociRegion || ''}`,
       proxyId: config.proxyId || NONE,
-      groupId: config.groupId || NONE
+      groupId: config.groupId || NONE,
+      enabled: config.enabled !== false
     })
     await Promise.all([loadProxies(), loadGroups()])
     setAddOpen(true)
@@ -337,7 +339,8 @@ export function Configs() {
           username: form.username,
           ociKeyPath: uploadedFile ? keyPath : undefined,
           proxyId: form.proxyId === NONE ? '' : form.proxyId,
-          groupId: form.groupId === NONE ? '' : form.groupId
+          groupId: form.groupId === NONE ? '' : form.groupId,
+          enabled: form.enabled
         })
         toast.success('配置已更新')
       } else {
@@ -347,7 +350,8 @@ export function Configs() {
           ...parseConfigContent(form.configContent),
           ociKeyPath: keyPath,
           proxyId: form.proxyId === NONE ? undefined : form.proxyId,
-          groupId: form.groupId === NONE ? '' : form.groupId
+          groupId: form.groupId === NONE ? '' : form.groupId,
+          enabled: form.enabled
         })
         toast.success('配置已添加')
       }
@@ -357,6 +361,16 @@ export function Configs() {
       toast.error(errorMessage(error, '操作失败'))
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const toggleConfigEnabled = async (config: Config, enabled: boolean) => {
+    try {
+      const res = await ociApi.updateCfgEnabled({ id: config.id, enabled })
+      toast.success(res.message || (enabled ? '配置已启用' : '配置已停用'))
+      await loadConfigs(page)
+    } catch (error) {
+      toast.error(errorMessage(error, '操作失败'))
     }
   }
 
@@ -743,6 +757,7 @@ export function Configs() {
                 />
               </TableHead>
               <TableHead>配置名</TableHead>
+              <TableHead>状态</TableHead>
               <TableHead className="hidden md:table-cell">租户</TableHead>
               <TableHead>分组</TableHead>
               <TableHead className="hidden lg:table-cell">区域</TableHead>
@@ -755,14 +770,14 @@ export function Configs() {
             {loading ? (
               Array.from({ length: 5 }).map((_, index) => (
                 <TableRow key={index}>
-                  <TableCell colSpan={8}>
+                  <TableCell colSpan={9}>
                     <Skeleton className="h-7 w-full" />
                   </TableCell>
                 </TableRow>
               ))
             ) : configs.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="p-0">
+                <TableCell colSpan={9} className="p-0">
                   <Empty className="border-0 py-14">
                     <EmptyHeader>
                       <EmptyMedia variant="icon">
@@ -800,6 +815,23 @@ export function Configs() {
                         {config.tenantCreateTime || '—'}
                       </p>
                     </button>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        aria-label={`${config.enabled !== false ? '停用' : '启用'} ${config.username}`}
+                        checked={config.enabled !== false}
+                        onCheckedChange={checked => void toggleConfigEnabled(config, checked)}
+                      />
+                      <span
+                        className={
+                          'text-[11.5px] ' +
+                          (config.enabled !== false ? 'text-[var(--success)]' : 'text-muted-foreground')
+                        }
+                      >
+                        {config.enabled !== false ? '启用' : '停用'}
+                      </span>
+                    </div>
                   </TableCell>
                   <TableCell className="hidden max-w-[180px] md:table-cell">
                     <span className="block truncate text-[12px] text-muted-foreground">{config.tenantName || '—'}</span>
@@ -918,6 +950,20 @@ export function Configs() {
                   value={form.username}
                   placeholder="例：主账号 · 新加坡"
                   onChange={event => setForm(prev => ({ ...prev, username: event.target.value }))}
+                />
+              </Field>
+
+              <Field orientation="horizontal">
+                <div className="flex flex-col gap-0.5">
+                  <FieldLabel htmlFor="config-enabled">启用配置</FieldLabel>
+                  <FieldDescription>
+                    停用后不会参与实例自动刷新、自动开机任务等后台操作。
+                  </FieldDescription>
+                </div>
+                <Switch
+                  id="config-enabled"
+                  checked={form.enabled}
+                  onCheckedChange={enabled => setForm(prev => ({ ...prev, enabled }))}
                 />
               </Field>
 

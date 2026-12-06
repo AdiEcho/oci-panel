@@ -85,6 +85,7 @@ func Setup(r *gin.Engine, cfg *config.Config) *Services {
 			oci.POST("/group/bind", ociCtrl.BatchBindConfigGroup)
 			oci.POST("/addCfg", ociCtrl.AddCfg)
 			oci.POST("/updateCfgName", ociCtrl.UpdateCfgName)
+			oci.POST("/updateCfgEnabled", ociCtrl.UpdateCfgEnabled)
 			oci.POST("/removeCfg", ociCtrl.RemoveCfg)
 			oci.POST("/uploadKey", ociCtrl.UploadKey)
 			oci.POST("/details", ociCtrl.GetConfigDetails)

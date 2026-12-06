@@ -204,6 +204,9 @@ func (s *TaskService) createInstance(ctx context.Context, task models.OciCreateT
 	if err := s.db.First(&user, "id = ?", task.UserID).Error; err != nil {
 		return fmt.Errorf("配置不存在或无法读取: %w", err), true
 	}
+	if !user.Enabled {
+		return fmt.Errorf("配置已停用，任务已停止自动执行"), true
+	}
 	var sshKey models.SSHKey
 	if err := s.db.First(&sshKey, "id = ?", task.SSHKeyID).Error; err != nil {
 		return fmt.Errorf("SSH密钥不存在或无法读取: %w", err), true

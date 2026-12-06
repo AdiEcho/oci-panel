@@ -18,6 +18,7 @@ type OciUser struct {
 	OciKeyPath       string     `gorm:"column:oci_key_path" json:"ociKeyPath"`
 	ProxyID          string     `gorm:"column:proxy_id;index" json:"proxyId"`            // 空字符串表示直连
 	GroupID          string     `gorm:"column:group_id;index;default:''" json:"groupId"` // 空字符串表示未分组
+	Enabled          bool       `gorm:"column:enabled;default:true" json:"enabled"`       // 停用后不参与后台自动任务
 	CreateTime       time.Time  `gorm:"column:create_time;autoCreateTime" json:"createTime"`
 }
 
@@ -44,6 +45,7 @@ type OciUserListResponse struct {
 	ProxyName        string `json:"proxyName"`
 	GroupID          string `json:"groupId"`
 	GroupName        string `json:"groupName"`
+	Enabled          bool   `json:"enabled"`
 	CreateTime       string `json:"createTime"`
 	InstanceCount    int    `json:"instanceCount"`
 	RunningInstances int    `json:"runningInstances"`
