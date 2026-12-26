@@ -41,6 +41,7 @@ export { instanceApi } from './instance'
 export { ociApi, vcnApi } from './oci'
 export type {
   ConfigItem,
+  ConfigInlineProxy,
   ConfigGroupItem,
   ConfigDetails,
   InstanceInfo,

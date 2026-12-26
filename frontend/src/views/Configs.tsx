@@ -22,9 +22,11 @@ import {
   proxyApi,
   taskApi,
   type ConfigGroupItem,
+  type ConfigInlineProxy,
   type KeyItem,
   type Preset,
-  type ProxyItem
+  type ProxyItem,
+  type ProxyTestResult
 } from '@/api'
 import { toast } from '@/lib/toast'
 import { formatFileSize } from '@/lib/utils'
@@ -53,6 +55,36 @@ import { CreateInstanceModal } from './configs/components/CreateInstanceModal'
 const PAGE_SIZE = 10
 
 const NONE = '__none'
+const MANUAL_PROXY = '__manual__'
+
+interface ManualProxyForm {
+  protocol: 'http' | 'https' | 'socks5'
+  host: string
+  port: string
+  username: string
+  password: string
+}
+
+const EMPTY_MANUAL_PROXY: ManualProxyForm = {
+  protocol: 'http',
+  host: '',
+  port: '8080',
+  username: '',
+  password: ''
+}
+
+function toInlineProxy(form: ManualProxyForm): ConfigInlineProxy | null {
+  const host = form.host.trim()
+  const port = Number(form.port)
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null
+  return {
+    protocol: form.protocol,
+    host,
+    port,
+    username: form.username.trim(),
+    password: form.password
+  }
+}
 
 interface InstanceForm {
   ociRegion: string
@@ -185,6 +217,9 @@ export function Configs() {
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const [form, setForm] = useState({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
+  const [manualProxy, setManualProxy] = useState<ManualProxyForm>(EMPTY_MANUAL_PROXY)
+  const [proxyTesting, setProxyTesting] = useState(false)
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
   const [instanceForm, setInstanceForm] = useState<InstanceForm>(EMPTY_INSTANCE_FORM)
   const [sshKeys, setSSHKeys] = useState<KeyItem[]>([])
   const [presets, setPresets] = useState<Preset[]>([])
@@ -303,7 +338,33 @@ export function Configs() {
     setAddOpen(false)
     setEditing(null)
     setForm({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
+    setManualProxy(EMPTY_MANUAL_PROXY)
+    setProxyTestResult(null)
+    setProxyTesting(false)
     setUploadedFile(null)
+  }
+
+  const testManualProxy = async () => {
+    const proxy = toInlineProxy(manualProxy)
+    if (!proxy) {
+      toast.error('请填写有效的代理地址和端口（1-65535）')
+      return
+    }
+    setProxyTesting(true)
+    setProxyTestResult(null)
+    try {
+      const response = await proxyApi.test({ ...proxy })
+      setProxyTestResult(response.data)
+      if (response.data.reachable) {
+        toast.success(`代理可用${response.data.egressIp ? `，出口 IP：${response.data.egressIp}` : ''}`)
+      } else {
+        toast.error(response.data.message || '代理不可用')
+      }
+    } catch (error) {
+      toast.error(errorMessage(error, '代理测试失败'))
+    } finally {
+      setProxyTesting(false)
+    }
   }
 
   const editConfig = async (config: Config) => {
@@ -315,6 +376,8 @@ export function Configs() {
       groupId: config.groupId || NONE,
       enabled: config.enabled !== false
     })
+    setManualProxy(EMPTY_MANUAL_PROXY)
+    setProxyTestResult(null)
     await Promise.all([loadProxies(), loadGroups()])
     setAddOpen(true)
   }
@@ -322,6 +385,12 @@ export function Configs() {
   const submitForm = async () => {
     if (!uploadedFile && !editing) {
       toast.error('请选择密钥文件')
+      return
+    }
+    const manualProxySelected = form.proxyId === MANUAL_PROXY
+    const inlineProxy = manualProxySelected ? toInlineProxy(manualProxy) : null
+    if (manualProxySelected && !inlineProxy) {
+      toast.error('请填写有效的代理地址和端口（1-65535）')
       return
     }
     setSubmitting(true)
@@ -338,7 +407,8 @@ export function Configs() {
           id: editing.id,
           username: form.username,
           ociKeyPath: uploadedFile ? keyPath : undefined,
-          proxyId: form.proxyId === NONE ? '' : form.proxyId,
+          proxyId: manualProxySelected ? undefined : form.proxyId === NONE ? '' : form.proxyId,
+          proxy: inlineProxy || undefined,
           groupId: form.groupId === NONE ? '' : form.groupId,
           enabled: form.enabled
         })
@@ -349,7 +419,8 @@ export function Configs() {
           tenantName: form.username,
           ...parseConfigContent(form.configContent),
           ociKeyPath: keyPath,
-          proxyId: form.proxyId === NONE ? undefined : form.proxyId,
+          proxyId: manualProxySelected || form.proxyId === NONE ? undefined : form.proxyId,
+          proxy: inlineProxy || undefined,
           groupId: form.groupId === NONE ? '' : form.groupId,
           enabled: form.enabled
         })
@@ -628,7 +699,8 @@ export function Configs() {
         value: p.id,
         label: `${p.name}（${p.protocol.toUpperCase()} ${p.host}:${p.port}）${p.enabled ? '' : ' [已禁用]'}`,
         disabled: !p.enabled
-      }))
+      })),
+      { value: MANUAL_PROXY, label: '手动输入代理（验证后保存）' }
     ],
     [proxies]
   )
@@ -988,7 +1060,13 @@ export function Configs() {
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="config-proxy">代理</FieldLabel>
-                  <Select value={form.proxyId} onValueChange={proxyId => setForm(prev => ({ ...prev, proxyId }))}>
+                  <Select
+                    value={form.proxyId}
+                    onValueChange={proxyId => {
+                      setProxyTestResult(null)
+                      setForm(prev => ({ ...prev, proxyId }))
+                    }}
+                  >
                     <SelectTrigger id="config-proxy" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
@@ -1007,6 +1085,97 @@ export function Configs() {
                     </Link>
                     中维护；直连使用服务器出口 IP。
                   </FieldDescription>
+                  {form.proxyId === MANUAL_PROXY ? (
+                    <div className="mt-1 space-y-3 rounded-lg border border-border p-3">
+                      <div className="grid gap-3 sm:grid-cols-[110px_1fr_100px]">
+                        <Field>
+                          <FieldLabel htmlFor="manual-proxy-protocol">协议</FieldLabel>
+                          <Select
+                            value={manualProxy.protocol}
+                            onValueChange={value => {
+                              setProxyTestResult(null)
+                              setManualProxy(prev => ({ ...prev, protocol: value as ManualProxyForm['protocol'] }))
+                            }}
+                          >
+                            <SelectTrigger id="manual-proxy-protocol" className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="http">HTTP</SelectItem>
+                              <SelectItem value="https">HTTPS</SelectItem>
+                              <SelectItem value="socks5">SOCKS5</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </Field>
+                        <Field>
+                          <FieldLabel htmlFor="manual-proxy-host">代理地址</FieldLabel>
+                          <Input
+                            id="manual-proxy-host"
+                            value={manualProxy.host}
+                            placeholder="例如 1.2.3.4"
+                            onChange={event => setManualProxy(prev => ({ ...prev, host: event.target.value }))}
+                          />
+                        </Field>
+                        <Field>
+                          <FieldLabel htmlFor="manual-proxy-port">端口</FieldLabel>
+                          <Input
+                            id="manual-proxy-port"
+                            type="number"
+                            min={1}
+                            max={65535}
+                            value={manualProxy.port}
+                            onChange={event => setManualProxy(prev => ({ ...prev, port: event.target.value }))}
+                          />
+                        </Field>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <Field>
+                          <FieldLabel htmlFor="manual-proxy-username">用户名（可选）</FieldLabel>
+                          <Input
+                            id="manual-proxy-username"
+                            value={manualProxy.username}
+                            autoComplete="off"
+                            onChange={event => setManualProxy(prev => ({ ...prev, username: event.target.value }))}
+                          />
+                        </Field>
+                        <Field>
+                          <FieldLabel htmlFor="manual-proxy-password">密码（可选）</FieldLabel>
+                          <Input
+                            id="manual-proxy-password"
+                            type="password"
+                            value={manualProxy.password}
+                            autoComplete="new-password"
+                            onChange={event => setManualProxy(prev => ({ ...prev, password: event.target.value }))}
+                          />
+                        </Field>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={proxyTesting}
+                          onClick={() => void testManualProxy()}
+                        >
+                          {proxyTesting ? '测试中' : '测试代理'}
+                        </Button>
+                        {proxyTestResult ? (
+                          <span
+                            className={
+                              'text-[11.5px] ' +
+                              (proxyTestResult.reachable ? 'text-[var(--success)]' : 'text-destructive')
+                            }
+                          >
+                            {proxyTestResult.reachable
+                              ? `可用${proxyTestResult.egressIp ? ` · 出口 IP ${proxyTestResult.egressIp}` : ''} · ${proxyTestResult.latencyMs}ms`
+                              : proxyTestResult.message || '不可用'}
+                          </span>
+                        ) : (
+                          <span className="text-[11.5px] text-muted-foreground">保存前会再次验证代理连通性。</span>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
                 </Field>
               </div>
 

@@ -20,6 +20,15 @@ export interface ConfigItem {
   runningInstances?: number
 }
 
+/** 添加/编辑配置时手动输入的代理参数。 */
+export interface ConfigInlineProxy {
+  protocol: string
+  host: string
+  port: number
+  username?: string
+  password?: string
+}
+
 /** 配置分组。configCount 为组内配置数量。 */
 export interface ConfigGroupItem {
   id: string
@@ -284,11 +293,19 @@ export const ociApi = {
     ociRegion: string
     ociKeyPath: string
     proxyId?: string
+    proxy?: ConfigInlineProxy
     groupId?: string
     enabled?: boolean
   }) => post('/oci/addCfg', req),
-  updateCfgName: (req: { id: string; username: string; ociKeyPath?: string; proxyId?: string; groupId?: string; enabled?: boolean }) =>
-    post('/oci/updateCfgName', req),
+  updateCfgName: (req: {
+    id: string
+    username: string
+    ociKeyPath?: string
+    proxyId?: string
+    proxy?: ConfigInlineProxy
+    groupId?: string
+    enabled?: boolean
+  }) => post('/oci/updateCfgName', req),
   updateCfgEnabled: (req: { id: string; enabled: boolean }) => post('/oci/updateCfgEnabled', req),
   removeCfg: (ids: string[]) => post('/oci/removeCfg', { ids }),
 

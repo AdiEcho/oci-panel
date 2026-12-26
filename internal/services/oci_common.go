@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -202,6 +203,42 @@ func isConflictError(err error) bool {
 		return false
 	}
 	return svcErr.GetHTTPStatusCode() == http.StatusConflict
+}
+
+// IsProxyTransportError reports whether err is a transport-layer failure on a
+// request routed through the config's enabled proxy, rather than an OCI API
+// response. For example a proxy rejecting CONNECT yields `Get "...": Forbidden`.
+func (s *OCIService) IsProxyTransportError(user *models.OciUser, err error) bool {
+	if user == nil || err == nil {
+		return false
+	}
+	var svcErr common.ServiceError
+	if errors.As(err, &svcErr) {
+		return false
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return false
+	}
+	proxy, perr := s.loadProxy(user.ProxyID)
+	return perr == nil && proxy != nil && proxy.Enabled
+}
+
+// DescribeOCIError returns a user-facing error message. Transport failures on
+// a proxied request name the proxy so they are not misread as bad OCI
+// credentials.
+func (s *OCIService) DescribeOCIError(user *models.OciUser, err error) string {
+	if err == nil {
+		return ""
+	}
+	if s.IsProxyTransportError(user, err) {
+		name := "已绑定代理"
+		if proxy, _ := s.loadProxy(user.ProxyID); proxy != nil && proxy.Name != "" {
+			name = "代理 " + proxy.Name
+		}
+		return fmt.Sprintf("代理连接失败（%s）: %v；请检查代理是否可用、是否需要认证，或改为直连后重试", name, err)
+	}
+	return err.Error()
 }
 
 func (s *OCIService) GetConfigProvider(user *models.OciUser) (common.ConfigurationProvider, error) {

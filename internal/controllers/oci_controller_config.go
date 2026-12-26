@@ -133,17 +133,87 @@ func (oc *OciController) UserPage(c *gin.Context) {
 	}, "success"))
 }
 
+// InlineProxyRequest 添加/编辑配置时手动输入的代理参数。
+type InlineProxyRequest struct {
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 type AddCfgRequest struct {
-	Username       string `json:"username" binding:"required"`
-	TenantName     string `json:"tenantName" binding:"required"`
-	OciTenantID    string `json:"ociTenantId" binding:"required"`
-	OciUserID      string `json:"ociUserId" binding:"required"`
-	OciFingerprint string `json:"ociFingerprint" binding:"required"`
-	OciRegion      string `json:"ociRegion" binding:"required"`
-	OciKeyPath     string `json:"ociKeyPath" binding:"required"`
-	ProxyID        string `json:"proxyId"`
-	GroupID        string `json:"groupId"`
-	Enabled        *bool  `json:"enabled"` // 缺省视为启用，兼容旧版前端
+	Username       string              `json:"username" binding:"required"`
+	TenantName     string              `json:"tenantName" binding:"required"`
+	OciTenantID    string              `json:"ociTenantId" binding:"required"`
+	OciUserID      string              `json:"ociUserId" binding:"required"`
+	OciFingerprint string              `json:"ociFingerprint" binding:"required"`
+	OciRegion      string              `json:"ociRegion" binding:"required"`
+	OciKeyPath     string              `json:"ociKeyPath" binding:"required"`
+	ProxyID        string              `json:"proxyId"`
+	Proxy          *InlineProxyRequest `json:"proxy"` // 手动输入代理：验证通过后自动保存并绑定
+	GroupID        string              `json:"groupId"`
+	Enabled        *bool               `json:"enabled"` // 缺省视为启用，兼容旧版前端
+}
+
+// createInlineProxy validates and connectivity-tests a manually entered proxy,
+// then persists it as a normal ProxyConfig so the config can bind its ID.
+func (oc *OciController) createInlineProxy(ctx context.Context, req *InlineProxyRequest) (*models.ProxyConfig, error) {
+	protocol := strings.ToLower(strings.TrimSpace(req.Protocol))
+	switch protocol {
+	case "http", "https", "socks5", "socks5h":
+	case "":
+		protocol = "http"
+	default:
+		return nil, fmt.Errorf("代理协议仅支持 HTTP/HTTPS/SOCKS5")
+	}
+	if protocol == "socks5h" {
+		protocol = "socks5"
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		return nil, fmt.Errorf("代理地址不能为空")
+	}
+	if req.Port < 1 || req.Port > 65535 {
+		return nil, fmt.Errorf("代理端口需在 1-65535 之间")
+	}
+
+	proxy := &models.ProxyConfig{
+		ID:       uuid.New().String(),
+		Protocol: protocol,
+		Host:     host,
+		Port:     req.Port,
+		Username: strings.TrimSpace(req.Username),
+		Password: req.Password,
+		Enabled:  true,
+	}
+	// 未落库的新代理没有 ID，Test 会按表单参数构建一次性传输层探测。
+	probe := *proxy
+	probe.ID = ""
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if result := oc.ociService.ProxyService().Test(ctx, &probe, ""); !result.Reachable {
+		return nil, fmt.Errorf("代理验证失败: %s", result.Message)
+	}
+
+	base := fmt.Sprintf("%s %s:%d", strings.ToUpper(protocol), host, req.Port)
+	proxy.Name = base
+	for i := 2; ; i++ {
+		var count int64
+		if err := database.GetDB().Model(&models.ProxyConfig{}).Where("name = ?", proxy.Name).Count(&count).Error; err != nil {
+			return nil, fmt.Errorf("保存手动代理失败: %w", err)
+		}
+		if count == 0 {
+			break
+		}
+		proxy.Name = fmt.Sprintf("%s (%d)", base, i)
+	}
+	proxy.CreateTime = time.Now()
+	proxy.UpdateTime = time.Now()
+	if err := database.GetDB().Create(proxy).Error; err != nil {
+		return nil, fmt.Errorf("保存手动代理失败: %w", err)
+	}
+	return proxy, nil
 }
 
 func (oc *OciController) AddCfg(c *gin.Context) {
@@ -180,8 +250,28 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 	}
 
 	// 添加配置时可直接指定代理，后续拉取租户信息即经该代理发出。
+	// 也支持手动输入代理：先验证连通性，验证通过后保存为代理记录再绑定。
 	proxyID := strings.TrimSpace(req.ProxyID)
-	if proxyID != "" {
+	if req.Proxy != nil && proxyID != "" {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "请选择已有代理或手动输入代理，二者只能选一"))
+		return
+	}
+	var createdProxy *models.ProxyConfig
+	proxySaved := false
+	defer func() {
+		if createdProxy != nil && !proxySaved {
+			database.GetDB().Where("id = ?", createdProxy.ID).Delete(&models.ProxyConfig{})
+		}
+	}()
+	if req.Proxy != nil {
+		proxy, err := oc.createInlineProxy(context.Background(), req.Proxy)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
+			return
+		}
+		createdProxy = proxy
+		proxyID = proxy.ID
+	} else if proxyID != "" {
 		var proxy models.ProxyConfig
 		if err := database.GetDB().Where("id = ?", proxyID).First(&proxy).Error; err != nil {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "代理不存在"))
@@ -219,6 +309,11 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 	ctx := context.Background()
 	tenantInfo, err := oc.ociService.GetTenantInfo(ctx, &user)
 	if err != nil {
+		// 走代理时的传输层失败（如代理返回 Forbidden/超时）单独指出代理，避免误判为凭据错误。
+		if oc.ociService.IsProxyTransportError(&user, err) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(400, oc.ociService.DescribeOCIError(&user, err)))
+			return
+		}
 		msg := "凭据校验失败: " + err.Error()
 		if strings.Contains(err.Error(), "Status Code: 401") {
 			msg += "（指纹已与私钥匹配，请确认该公钥仍绑定在此用户上，且服务器时间偏差不超过 5 分钟）"
@@ -243,6 +338,7 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to create user"))
 		return
 	}
+	proxySaved = true
 	// GORM 对有 default 标签的零值字段会走数据库默认值，停用状态需显式落库。
 	if !user.Enabled {
 		if err := database.GetDB().Model(&models.OciUser{}).Where("id = ?", user.ID).Update("enabled", false).Error; err != nil {
@@ -255,12 +351,13 @@ func (oc *OciController) AddCfg(c *gin.Context) {
 }
 
 type UpdateCfgNameRequest struct {
-	ID         string  `json:"id" binding:"required"`
-	Username   string  `json:"username" binding:"required"`
-	OciKeyPath string  `json:"ociKeyPath"`
-	ProxyID    *string `json:"proxyId"`
-	GroupID    *string `json:"groupId"`
-	Enabled    *bool   `json:"enabled"`
+	ID         string              `json:"id" binding:"required"`
+	Username   string              `json:"username" binding:"required"`
+	OciKeyPath string              `json:"ociKeyPath"`
+	ProxyID    *string             `json:"proxyId"`
+	Proxy      *InlineProxyRequest `json:"proxy"` // 手动输入代理：验证通过后自动保存并绑定
+	GroupID    *string             `json:"groupId"`
+	Enabled    *bool               `json:"enabled"`
 }
 
 func (oc *OciController) UpdateCfgName(c *gin.Context) {
@@ -283,7 +380,26 @@ func (oc *OciController) UpdateCfgName(c *gin.Context) {
 	}
 
 	// 指针为空表示未提交该字段，保持不变；空字符串表示改为直连。
-	if req.ProxyID != nil {
+	var createdProxy *models.ProxyConfig
+	proxySaved := false
+	defer func() {
+		if createdProxy != nil && !proxySaved {
+			database.GetDB().Where("id = ?", createdProxy.ID).Delete(&models.ProxyConfig{})
+		}
+	}()
+	if req.Proxy != nil && req.ProxyID != nil && strings.TrimSpace(*req.ProxyID) != "" {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(400, "请选择已有代理或手动输入代理，二者只能选一"))
+		return
+	}
+	if req.Proxy != nil {
+		proxy, err := oc.createInlineProxy(c.Request.Context(), req.Proxy)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(400, err.Error()))
+			return
+		}
+		createdProxy = proxy
+		updates["proxy_id"] = proxy.ID
+	} else if req.ProxyID != nil {
 		proxyID := strings.TrimSpace(*req.ProxyID)
 		if proxyID != "" {
 			var proxy models.ProxyConfig
@@ -320,6 +436,7 @@ func (oc *OciController) UpdateCfgName(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(500, "Failed to update"))
 		return
 	}
+	proxySaved = true
 	oc.ociService.InvalidateClientCache(req.ID)
 
 	c.JSON(http.StatusOK, models.SuccessResponse(nil, "Updated successfully"))
