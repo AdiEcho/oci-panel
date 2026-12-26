@@ -21,6 +21,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/
 import { Skeleton } from '@/components/ui/skeleton'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { toast } from '@/lib/toast'
+import { parseProxyInput } from '@/lib/proxy'
 import { cn, debounce } from '@/lib/utils'
 
 interface ProxyFormState {
@@ -74,6 +75,7 @@ export function Proxies() {
   const [showEditModal, setShowEditModal] = useState(false)
   const [editingProxy, setEditingProxy] = useState<ProxyItem | null>(null)
   const [form, setForm] = useState<ProxyFormState>(blankForm)
+  const [quickPaste, setQuickPaste] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null)
@@ -160,12 +162,14 @@ export function Proxies() {
     setEditingProxy(null)
     setTestResult(null)
     setForm(blankForm())
+    setQuickPaste('')
     setShowEditModal(true)
   }
 
   const editProxy = (proxy: ProxyItem) => {
     setEditingProxy(proxy)
     setTestResult(null)
+    setQuickPaste('')
     setForm({
       name: proxy.name,
       protocol: proxy.protocol,
@@ -183,6 +187,29 @@ export function Proxies() {
     setShowEditModal(false)
     setEditingProxy(null)
     setTestResult(null)
+    setQuickPaste('')
+  }
+
+  // 粘贴整段代理信息时自动解析并填充表单，例如 host:port:用户名:密码。
+  const applyParsedProxy = (value: string): boolean => {
+    const parsed = parseProxyInput(value)
+    if (!parsed) return false
+    setTestResult(null)
+    setForm(prev => ({
+      ...prev,
+      protocol: (parsed.protocol ?? prev.protocol) as ProxyProtocol,
+      name: prev.name.trim() || editingProxy ? prev.name : parsed.host,
+      host: parsed.host,
+      port: parsed.port,
+      username: parsed.username,
+      password: parsed.password || prev.password
+    }))
+    return true
+  }
+
+  const handleQuickPaste = (value: string) => {
+    setQuickPaste(value)
+    applyParsedProxy(value)
   }
 
   const submitForm = async () => {
@@ -618,6 +645,19 @@ export function Proxies() {
             }}
           >
             <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="proxy-quick-paste">快速粘贴</FieldLabel>
+                <Input
+                  id="proxy-quick-paste"
+                  value={quickPaste}
+                  placeholder="粘贴代理，例如 host:port:用户名:密码"
+                  autoComplete="off"
+                  onChange={event => handleQuickPaste(event.target.value)}
+                />
+                <FieldDescription className="text-[11px]">
+                  支持 host:port:用户名:密码 或 http://用户名:密码@host:port，粘贴后自动填充下方字段。
+                </FieldDescription>
+              </Field>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_140px]">
                 <Field>
                   <FieldLabel htmlFor="proxy-name">代理名称</FieldLabel>
@@ -658,6 +698,15 @@ export function Proxies() {
                     value={form.host}
                     placeholder="127.0.0.1 或 proxy.example.com"
                     onChange={event => setForm(prev => ({ ...prev, host: event.target.value }))}
+                    onPaste={event => {
+                      const text = event.clipboardData.getData('text')
+                      if (text.includes(':')) {
+                        if (applyParsedProxy(text)) {
+                          event.preventDefault()
+                          setQuickPaste(text.trim())
+                        }
+                      }
+                    }}
                   />
                 </Field>
                 <Field>

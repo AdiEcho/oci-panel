@@ -29,6 +29,7 @@ import {
   type ProxyTestResult
 } from '@/api'
 import { toast } from '@/lib/toast'
+import { parseProxyInput } from '@/lib/proxy'
 import { formatFileSize } from '@/lib/utils'
 import { PageHeader } from '@/components/ui/page-header'
 import { Panel } from '@/components/ui/panel'
@@ -218,6 +219,7 @@ export function Configs() {
 
   const [form, setForm] = useState({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
   const [manualProxy, setManualProxy] = useState<ManualProxyForm>(EMPTY_MANUAL_PROXY)
+  const [manualProxyPaste, setManualProxyPaste] = useState('')
   const [proxyTesting, setProxyTesting] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
   const [instanceForm, setInstanceForm] = useState<InstanceForm>(EMPTY_INSTANCE_FORM)
@@ -339,9 +341,24 @@ export function Configs() {
     setEditing(null)
     setForm({ username: '', configContent: '', proxyId: NONE, groupId: NONE, enabled: true })
     setManualProxy(EMPTY_MANUAL_PROXY)
+    setManualProxyPaste('')
     setProxyTestResult(null)
     setProxyTesting(false)
     setUploadedFile(null)
+  }
+
+  const applyManualPaste = (value: string) => {
+    setManualProxyPaste(value)
+    const parsed = parseProxyInput(value)
+    if (!parsed) return
+    setProxyTestResult(null)
+    setManualProxy(prev => ({
+      protocol: parsed.protocol ?? prev.protocol,
+      host: parsed.host,
+      port: String(parsed.port),
+      username: parsed.username,
+      password: parsed.password
+    }))
   }
 
   const testManualProxy = async () => {
@@ -377,6 +394,7 @@ export function Configs() {
       enabled: config.enabled !== false
     })
     setManualProxy(EMPTY_MANUAL_PROXY)
+    setManualProxyPaste('')
     setProxyTestResult(null)
     await Promise.all([loadProxies(), loadGroups()])
     setAddOpen(true)
@@ -1087,6 +1105,19 @@ export function Configs() {
                   </FieldDescription>
                   {form.proxyId === MANUAL_PROXY ? (
                     <div className="mt-1 space-y-3 rounded-lg border border-border p-3">
+                      <Field>
+                        <FieldLabel htmlFor="manual-proxy-paste">快速粘贴</FieldLabel>
+                        <Input
+                          id="manual-proxy-paste"
+                          value={manualProxyPaste}
+                          placeholder="粘贴代理，例如 host:port:用户名:密码"
+                          autoComplete="off"
+                          onChange={event => applyManualPaste(event.target.value)}
+                        />
+                        <FieldDescription className="text-[11px]">
+                          支持 host:port:用户名:密码 或 http://用户名:密码@host:port，粘贴后自动填充下方字段。
+                        </FieldDescription>
+                      </Field>
                       <div className="grid gap-3 sm:grid-cols-[110px_1fr_100px]">
                         <Field>
                           <FieldLabel htmlFor="manual-proxy-protocol">协议</FieldLabel>
